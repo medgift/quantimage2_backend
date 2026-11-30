@@ -38,6 +38,7 @@ from quantimage2_backend_common.models import (
     FeatureExtraction,
     LabelCategory,
     Model,
+    NAME_MAX_LENGTH,
     _utcnow,
 )
 
@@ -54,7 +55,6 @@ COUNT_KEYS = (
 
 UNASSIGNED_SETUP_NAME = "Unassigned"
 LEGACY_SETUP_SUFFIX = " (legacy)"
-NAME_MAX_LENGTH = 255
 
 # Collection columns that a copy does not inherit
 _NOT_COPIED_COLLECTION_COLUMNS = ("id", "created_at", "updated_at", "setup_id")

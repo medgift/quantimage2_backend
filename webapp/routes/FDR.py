@@ -36,8 +36,8 @@ def simpleFDR():
     # Every object below is loaded by an ID taken from the request, and none of
     # the loaders filter by user, so check ownership here. Answer 404 rather
     # than 403 so a caller can't probe which IDs exist for other users.
-    extraction = FeatureExtraction.find_by_id(body["extraction_id"])
-    if extraction is None or extraction.user_id != g.user:
+    extraction = FeatureExtraction.find_owned(body["extraction_id"], g.user)
+    if extraction is None:
         return _not_found(f"Feature extraction {body['extraction_id']} not found")
 
     # With an analysis setup, its outcome, training patients and labels (read
@@ -55,15 +55,12 @@ def simpleFDR():
                 jsonify({"error": "Analysis setup has no outcome"}), 400
             )
         label_category = setup.label_category
-        if setup.training_patients:
-            training_patients = setup.training_patients
-            gt = setup_ground_truth(setup, training_patients)
-        else:
-            # A draft without a split yet screens on every labelled patient
-            gt = setup_ground_truth(
-                setup, [l.patient_id for l in label_category.labels]
-            )
-            training_patients = [row[0] for row in gt]
+        # A draft without a split yet screens on every labelled patient
+        patients = setup.training_patients or [
+            l.patient_id for l in label_category.labels
+        ]
+        gt = setup_ground_truth(setup, patients)
+        training_patients = setup.training_patients or [row[0] for row in gt]
     else:
         if training_patients is None or gt is None:
             return make_response(

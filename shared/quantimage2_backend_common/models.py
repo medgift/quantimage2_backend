@@ -309,6 +309,16 @@ class FeatureExtraction(BaseModel, db.Model):
         return query_results
 
     @classmethod
+    def find_owned(cls, extraction_id, user_id) -> Optional["FeatureExtraction"]:
+        """The extraction, or None if it doesn't exist or isn't ``user_id``'s."""
+        if extraction_id is None or user_id is None:
+            return None
+        extraction = cls.find_by_id(extraction_id)
+        if extraction is None or extraction.user_id != user_id:
+            return None
+        return extraction
+
+    @classmethod
     def find_by_id_populate(cls, id):
         populated_extraction = (
             cls.query.filter(cls.id == id)
@@ -844,15 +854,44 @@ class FeatureCollection(BaseModel, db.Model):
         self.test_patients = test_patients
 
     @classmethod
-    def find_by_extraction(cls, extraction_id):
-
-        query = cls.query.filter(
-            cls.feature_extraction_id == extraction_id,
+    def in_setup(cls, name, feature_extraction_id, feature_ids, setup):
+        """Unsaved collection in ``setup``, with the setup's split."""
+        collection = cls(
+            name, feature_extraction_id, feature_ids, None, None, None, None
         )
+        collection.apply_setup(setup)
+        return collection
 
-        feature_collections = query.all()
+    def apply_setup(self, setup) -> None:
+        """Put the collection in ``setup`` and copy the setup's split into the
+        legacy split columns."""
+        self.setup_id = setup.id
+        self.data_splitting_type = setup.data_splitting_type
+        self.train_test_split_type = setup.train_test_split_type
+        self.training_patients = setup.training_patients
+        self.test_patients = setup.test_patients
 
-        return feature_collections
+    @classmethod
+    def find_owned(cls, collection_id, user_id) -> Optional["FeatureCollection"]:
+        """The collection, or None if it doesn't exist or isn't ``user_id``'s.
+        Collections have no owner column: ownership goes through the extraction."""
+        if collection_id is None or user_id is None:
+            return None
+        collection = cls.find_by_id(collection_id)
+        if (
+            collection is None
+            or FeatureExtraction.find_owned(collection.feature_extraction_id, user_id)
+            is None
+        ):
+            return None
+        return collection
+
+    @classmethod
+    def find_by_extraction(cls, extraction_id, setup_id=None):
+        query = cls.query.filter(cls.feature_extraction_id == extraction_id)
+        if setup_id is not None:
+            query = query.filter(cls.setup_id == setup_id)
+        return query.all()
 
     # Name of the collection
     name = db.Column(db.String(255), nullable=False, unique=False)
@@ -980,6 +1019,10 @@ def is_complete_label(label_content: Any, label_type: str) -> bool:
     return True
 
 
+# Max length of a setup / collection name (their String(255) columns)
+NAME_MAX_LENGTH = 255
+
+
 class ANALYSIS_SETUP_KINDS(Enum):
     STANDARD = "standard"
     LEGACY = "legacy"
@@ -1076,7 +1119,8 @@ class AnalysisSetup(BaseModel, db.Model):
     @classmethod
     def find_by_extraction(cls, extraction_id, user_id) -> List["AnalysisSetup"]:
         return (
-            cls.query.filter_by(feature_extraction_id=extraction_id, user_id=user_id)
+            cls.query.options(joinedload(cls.label_category))
+            .filter_by(feature_extraction_id=extraction_id, user_id=user_id)
             .order_by(cls.created_at.desc(), cls.id.desc())
             .all()
         )
@@ -1084,25 +1128,37 @@ class AnalysisSetup(BaseModel, db.Model):
     @classmethod
     def find_by_album(cls, album_id, user_id) -> List["AnalysisSetup"]:
         return (
-            cls.query.join(
-                FeatureExtraction, cls.feature_extraction_id == FeatureExtraction.id
-            )
+            cls.query.options(joinedload(cls.label_category))
+            .join(FeatureExtraction, cls.feature_extraction_id == FeatureExtraction.id)
             .filter(FeatureExtraction.album_id == album_id, cls.user_id == user_id)
             .order_by(cls.created_at.desc(), cls.id.desc())
             .all()
         )
 
-    def to_dict(self):
-        n_collections = (
-            db.session.query(sqlalchemy.func.count(FeatureCollection.id))
-            .filter(FeatureCollection.setup_id == self.id)
-            .scalar()
-        )
-        n_models = (
-            db.session.query(sqlalchemy.func.count(Model.id))
-            .filter(Model.setup_id == self.id)
-            .scalar()
-        )
+    @staticmethod
+    def count_children(setup_ids) -> Dict[str, Dict[int, int]]:
+        """Collection and model counts of each of ``setup_ids`` (one grouped
+        COUNT per table), in the shape ``to_dict(counts=...)`` takes."""
+        counts = {}
+        for key, child in (("collections", FeatureCollection), ("models", Model)):
+            rows = (
+                db.session.query(child.setup_id, sqlalchemy.func.count(child.id))
+                .filter(child.setup_id.in_(setup_ids))
+                .group_by(child.setup_id)
+                .all()
+                if setup_ids
+                else []
+            )
+            counts[key] = dict(rows)
+        return counts
+
+    def to_dict(self, *, counts: Optional[Dict[str, Dict[int, int]]] = None):
+        """``counts``: precomputed ``count_children`` result (for lists);
+        without it, the counts are queried for this setup alone."""
+        if counts is None:
+            counts = self.count_children([self.id])
+        n_collections = counts["collections"].get(self.id, 0)
+        n_models = counts["models"].get(self.id, 0)
         label_category = self.label_category
         return {
             "id": self.id,
@@ -1620,6 +1676,13 @@ class Model(BaseModel, db.Model):
     def find_by_id(cls, model_id):
         instance = cls.query.filter_by(id=model_id).one_or_none()
         return instance
+
+    @property
+    def split_key(self) -> tuple:
+        """``AnalysisSetup.split_key`` of the split this model was trained on."""
+        return AnalysisSetup.split_key(
+            self.data_splitting_type, self.training_patient_ids, self.test_patient_ids
+        )
 
     def to_dict(self):
         return {

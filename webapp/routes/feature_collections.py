@@ -5,6 +5,7 @@ from flask import Blueprint, jsonify, request, g, Response
 
 from quantimage2_backend_common.models import (
     AnalysisSetup,
+    NAME_MAX_LENGTH,
     FeatureExtraction,
     FeatureCollection,
 )
@@ -35,24 +36,6 @@ def before_request():
 
 # Collection fields a client may change; the split and setup are fixed
 PATCHABLE_COLLECTION_FIELDS = {"name", "feature_ids"}
-
-
-def _find_owned_extraction(extraction_id):
-    extraction = FeatureExtraction.find_by_id(extraction_id)
-    if extraction is None or extraction.user_id != g.user:
-        return None
-    return extraction
-
-
-def _find_owned_collection(feature_collection_id):
-    """Collections have no owner column: ownership goes through the extraction."""
-    collection = FeatureCollection.find_by_id(feature_collection_id)
-    if (
-        collection is None
-        or _find_owned_extraction(collection.feature_extraction_id) is None
-    ):
-        return None
-    return collection
 
 
 def _check_target_setup(setup, extraction_id):
@@ -109,16 +92,13 @@ def feature_collections_new():
 
 @bp.route("/feature-collections/extraction/<extraction_id>")
 def feature_collections_by_extraction(extraction_id):
-    if _find_owned_extraction(extraction_id) is None:
+    if FeatureExtraction.find_owned(extraction_id, g.user) is None:
         return jsonify({"error": "Feature extraction not found"}), 404
-
-    collections = FeatureCollection.find_by_extraction(extraction_id)
 
     setup_id, error = setup_id_query_param()
     if error is not None:
         return error
-    if setup_id is not None:
-        collections = [c for c in collections if c.setup_id == setup_id]
+    collections = FeatureCollection.find_by_extraction(extraction_id, setup_id=setup_id)
 
     # TODO - Maybe have another route for this, that returns just the collection objects (more standard)
     serialized_collections = list(map(lambda c: c.format_collection(), collections))
@@ -127,7 +107,7 @@ def feature_collections_by_extraction(extraction_id):
 
 @bp.route("/feature-collections/<feature_collection_id>/copy", methods=["POST"])
 def copy_feature_collection(feature_collection_id):
-    collection = _find_owned_collection(feature_collection_id)
+    collection = FeatureCollection.find_owned(feature_collection_id, g.user)
     if collection is None:
         return jsonify({"error": "Feature collection not found"}), 404
 
@@ -140,7 +120,7 @@ def copy_feature_collection(feature_collection_id):
         return error
 
     # Models are not copied: they were trained in the source setup
-    copied = _new_collection_in_setup(
+    copied = FeatureCollection.in_setup(
         copy_name(collection.name),
         collection.feature_extraction_id,
         list(collection.feature_ids),
@@ -224,21 +204,6 @@ def download_collection_by_id(feature_collection_id):
     )
 
 
-def _new_collection_in_setup(name, feature_extraction_id, feature_ids, setup):
-    """Unsaved collection in ``setup``, with the setup's split."""
-    collection = FeatureCollection(
-        name,
-        feature_extraction_id,
-        feature_ids,
-        setup.data_splitting_type,
-        setup.train_test_split_type,
-        setup.training_patients,
-        setup.test_patients,
-    )
-    collection.setup_id = setup.id
-    return collection
-
-
 def save_feature_collection_new(feature_extraction_id, name, feature_ids, setup):
     # The same selection saved twice in one setup is deduplicated; the split
     # is fixed by the (locked) setup, so it needs no separate criterion.
@@ -251,7 +216,7 @@ def save_feature_collection_new(feature_extraction_id, name, feature_ids, setup)
     ).all()
     collection = next((c for c in candidates if c.feature_ids == feature_ids), None)
     if collection is None:
-        collection = _new_collection_in_setup(
+        collection = FeatureCollection.in_setup(
             name, feature_extraction_id, feature_ids, setup
         )
         collection.save_to_db()
@@ -273,7 +238,7 @@ def save_feature_collection(feature_extraction_id, name, feature_ids):
 
 
 def get_feature_collection(feature_collection_id):
-    collection = _find_owned_collection(feature_collection_id)
+    collection = FeatureCollection.find_owned(feature_collection_id, g.user)
 
     if collection is None:
         return jsonify({"error": "Feature collection not found"}), 404
@@ -282,7 +247,7 @@ def get_feature_collection(feature_collection_id):
 
 
 def update_feature_collection(feature_collection_id):
-    collection = _find_owned_collection(feature_collection_id)
+    collection = FeatureCollection.find_owned(feature_collection_id, g.user)
 
     if collection is None:
         return jsonify({"error": "Feature collection not found"}), 404
@@ -299,13 +264,33 @@ def update_feature_collection(feature_collection_id):
             400,
         )
 
+    if "name" in changes and (
+        not isinstance(changes["name"], str)
+        or not changes["name"].strip()
+        or len(changes["name"]) > NAME_MAX_LENGTH
+    ):
+        return (
+            jsonify(
+                {
+                    "error": "name must be a non-empty string of at most "
+                    f"{NAME_MAX_LENGTH} characters"
+                }
+            ),
+            400,
+        )
+    if "feature_ids" in changes and (
+        not isinstance(changes["feature_ids"], list)
+        or not all(isinstance(f, str) for f in changes["feature_ids"])
+    ):
+        return jsonify({"error": "feature_ids must be a list of feature IDs"}), 400
+
     collection.update(**changes)
 
     return jsonify(collection.format_collection(with_values=True))
 
 
 def delete_feature_collection(feature_collection_id):
-    if _find_owned_collection(feature_collection_id) is None:
+    if FeatureCollection.find_owned(feature_collection_id, g.user) is None:
         return jsonify({"error": "Feature collection not found"}), 404
     deleted_collection = FeatureCollection.delete_by_id(feature_collection_id)
 

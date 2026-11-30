@@ -28,7 +28,6 @@ interactively. Paths in the config file are relative to the config file.
 """
 
 import argparse
-import datetime
 import getpass
 import os
 import shutil
@@ -333,6 +332,7 @@ def prepare_user(report: UserReport, refs: dict, dry_run: bool):
         FeatureCollection,
         FeatureExtraction,
         Model,
+        _utcnow,
         db,
     )
 
@@ -456,7 +456,7 @@ def prepare_user(report: UserReport, refs: dict, dry_run: bool):
         latest.test_patients = refs["test"]
 
     if create_setup:
-        now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+        now = _utcnow()
         db.session.add(
             AnalysisSetup(
                 user_id=user_id,

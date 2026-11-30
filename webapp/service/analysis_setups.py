@@ -11,7 +11,7 @@ NOTE: never log patient IDs or label values.
 
 import logging
 import os
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
 from flask import g
 
@@ -28,6 +28,7 @@ from quantimage2_backend_common.models import (
     Label,
     LabelCategory,
     Model,
+    NAME_MAX_LENGTH,
     _utcnow,
     db,
     is_complete_label,
@@ -68,11 +69,15 @@ class SetupError(Exception):
 
 
 def _extraction_features_df(extraction):
+    """The extraction's features DataFrame, read once per request (memoized
+    on ``flask.g``): a copy with collections needs both patients and feature IDs."""
     # Imported here: routes.features pulls in the whole features blueprint
     from routes.features import get_features_cache_or_db
 
-    _, features_df = get_features_cache_or_db(extraction, g.token)
-    return features_df
+    cache = g.setdefault("_extraction_features_dfs", {})
+    if extraction.id not in cache:
+        _, cache[extraction.id] = get_features_cache_or_db(extraction, g.token)
+    return cache[extraction.id]
 
 
 def get_extraction_patients(extraction) -> List[str]:
@@ -103,12 +108,8 @@ def get_owned_setup(setup_id, user_id) -> AnalysisSetup:
 
 
 def get_owned_extraction(extraction_id, user_id) -> FeatureExtraction:
-    extraction = (
-        FeatureExtraction.find_by_id(extraction_id)
-        if extraction_id is not None
-        else None
-    )
-    if extraction is None or extraction.user_id != user_id:
+    extraction = FeatureExtraction.find_owned(extraction_id, user_id)
+    if extraction is None:
         raise SetupError(404, f"Feature extraction {extraction_id} not found")
     return extraction
 
@@ -134,7 +135,6 @@ def _get_outcome_for_extraction(label_category_id, extraction, user_id):
 # ---------------------------------------------------------------------------
 
 
-NAME_MAX_LENGTH = 255
 COPY_SUFFIX = " (copy)"
 
 
@@ -172,15 +172,18 @@ def _complete_label_patients(label_category) -> set:
 # ---------------------------------------------------------------------------
 
 
+def _to_dicts(setups) -> List[dict]:
+    counts = AnalysisSetup.count_children([s.id for s in setups])
+    return [s.to_dict(counts=counts) for s in setups]
+
+
 def list_by_extraction(extraction_id, user_id) -> List[dict]:
     get_owned_extraction(extraction_id, user_id)
-    return [
-        s.to_dict() for s in AnalysisSetup.find_by_extraction(extraction_id, user_id)
-    ]
+    return _to_dicts(AnalysisSetup.find_by_extraction(extraction_id, user_id))
 
 
 def list_by_album(album_id, user_id) -> List[dict]:
-    return [s.to_dict() for s in AnalysisSetup.find_by_album(album_id, user_id)]
+    return _to_dicts(AnalysisSetup.find_by_album(album_id, user_id))
 
 
 def create_setup(extraction_id, body, user_id) -> AnalysisSetup:
@@ -304,10 +307,7 @@ def lock_setup(setup_id, user_id):
     setup.locked_at = now
     # Keep the collections' legacy split columns in step with the final split
     for collection in setup.collections:
-        collection.data_splitting_type = setup.data_splitting_type
-        collection.train_test_split_type = setup.train_test_split_type
-        collection.training_patients = training
-        collection.test_patients = test
+        collection.apply_setup(setup)
     if category.locked_at is None:
         category.locked_at = now
     db.session.add(category)
@@ -348,15 +348,12 @@ def copy_setup(setup_id, body, user_id) -> dict:
             return None
         return [p for p in patients if p in target_set]
 
+    full_dataset = source.data_splitting_type == DATA_SPLITTING_TYPES.FULLDATASET.value
     training = _restrict(source.training_patients)
-    if source.data_splitting_type == DATA_SPLITTING_TYPES.FULLDATASET.value:
-        test = None
-        split_patients = set(source.training_patients or [])
-    else:
-        test = _restrict(source.test_patients)
-        split_patients = set(source.training_patients or []) | set(
-            source.test_patients or []
-        )
+    test = None if full_dataset else _restrict(source.test_patients)
+    split_patients = set(source.training_patients or [])
+    if not full_dataset:
+        split_patients |= set(source.test_patients or [])
 
     new_setup = AnalysisSetup(
         user_id=user_id,
@@ -392,16 +389,9 @@ def copy_setup(setup_id, body, user_id) -> dict:
             if not kept:
                 # Nothing of it exists in the target extraction: not copied
                 continue
-            new_collection = FeatureCollection(
-                collection.name,
-                target.id,
-                kept,
-                new_setup.data_splitting_type,
-                new_setup.train_test_split_type,
-                new_setup.training_patients,
-                new_setup.test_patients,
+            new_collection = FeatureCollection.in_setup(
+                collection.name, target.id, kept, new_setup
             )
-            new_collection.setup_id = new_setup.id
             db.session.add(new_collection)
             copied_collections.append(new_collection)
 
@@ -421,9 +411,7 @@ def copy_setup(setup_id, body, user_id) -> dict:
 def delete_setup(setup_id, user_id) -> dict:
     setup = get_owned_setup(setup_id, user_id)
 
-    collection_ids = [
-        c.id for c in FeatureCollection.query.filter_by(setup_id=setup.id).all()
-    ]
+    collection_ids = [c.id for c in setup.collections]
     # Models of the setup, plus models of another setup that use one of its
     # collections (backfilled outcome-less models): the cascade deletes those too
     model_filter = Model.setup_id == setup.id

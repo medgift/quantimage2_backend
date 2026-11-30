@@ -42,13 +42,6 @@ def _error(message, status):
     return jsonify({"error": message}), status
 
 
-def _find_owned_extraction(extraction_id):
-    extraction = FeatureExtraction.find_by_id(extraction_id)
-    if extraction is None or extraction.user_id != g.user:
-        return None
-    return extraction
-
-
 def _validate_training_request(body):
     """Return ``(setup, error_response)`` for a training request body."""
     setup_id = body.get("setup-id")
@@ -59,18 +52,15 @@ def _validate_training_request(body):
     if setup is None:
         return None, _error("Analysis setup not found", 404)
 
-    extraction = _find_owned_extraction(body.get("extraction-id"))
+    extraction = FeatureExtraction.find_owned(body.get("extraction-id"), g.user)
     if extraction is None:
         return None, _error("Feature extraction not found", 404)
 
     collection_id = body.get("collection-id")
     collection = None
     if collection_id is not None:
-        collection = FeatureCollection.find_by_id(collection_id)
-        if (
-            collection is None
-            or _find_owned_extraction(collection.feature_extraction_id) is None
-        ):
+        collection = FeatureCollection.find_owned(collection_id, g.user)
+        if collection is None:
             return None, _error("Feature collection not found", 404)
 
     if setup.feature_extraction_id != extraction.id:
@@ -94,12 +84,37 @@ def _validate_training_request(body):
     return setup, None
 
 
+def _as_model_id(model_id):
+    """Integer form of a requested model ID (int, or digits as a string from a
+    URL / JSON body); None if it can't name a model."""
+    if isinstance(model_id, bool):
+        return None
+    if isinstance(model_id, int):
+        return model_id
+    if isinstance(model_id, float) and model_id.is_integer():
+        return int(model_id)
+    if isinstance(model_id, str):
+        try:
+            return int(model_id)
+        except ValueError:
+            return None
+    return None
+
+
 def _find_scoped_models(model_ids):
-    """Load models to compare/plot: each must exist and be the user's, and all
-    must belong to one analysis setup. Returns ``(models, error_response)``."""
+    """Load models to compare/plot, in request order: each must exist and be
+    the user's, and all must belong to one analysis setup. Returns
+    ``(models, error_response)``."""
+    ids = [_as_model_id(model_id) for model_id in model_ids]
+    wanted = {i for i in ids if i is not None}
+    by_id = (
+        {m.id: m for m in Model.query.filter(Model.id.in_(wanted)).all()}
+        if wanted
+        else {}
+    )
     models = []
-    for model_id in model_ids:
-        model = Model.find_by_id(model_id)
+    for model_id, as_id in zip(model_ids, ids):
+        model = by_id.get(as_id)
         if model is None or model.user_id != g.user:
             return None, _error(f"Model {model_id} not found", 404)
         models.append(model)
@@ -113,22 +128,14 @@ def _find_scoped_models(model_ids):
 def _different_split_model_ids(models):
     """IDs of models trained on another split than their setup's (legacy
     setups with mixed splits)."""
-    flagged = []
-    for model in models:
-        setup = model.setup
-        if setup is None:
-            continue
-        model_key = AnalysisSetup.split_key(
-            model.data_splitting_type,
-            model.training_patient_ids,
-            model.test_patient_ids,
-        )
-        setup_key = AnalysisSetup.split_key(
-            setup.data_splitting_type, setup.training_patients, setup.test_patients
-        )
-        if model_key != setup_key:
-            flagged.append(model.id)
-    return flagged
+    # Every model shares one setup (checked by _find_scoped_models)
+    setup = models[0].setup if models else None
+    if setup is None:
+        return []
+    setup_key = AnalysisSetup.split_key(
+        setup.data_splitting_type, setup.training_patients, setup.test_patients
+    )
+    return [model.id for model in models if model.split_key != setup_key]
 
 
 @bp.route("/models/<album_id>", methods=("GET", "POST"))
@@ -306,15 +313,12 @@ def plot_test_predictions(id):
     model_ids = [int(mid) for mid in model_ids]
     print("Final model_ids:", model_ids)  # Debug print
 
-    _, error = _find_scoped_models(model_ids)
+    models, error = _find_scoped_models(model_ids)
     if error is not None:
         return error
 
     # Check model type from first model to determine plot type
-    first_model = Model.find_by_id(model_ids[0])
-    if not first_model:
-        return jsonify({"error": f"Model {model_ids[0]} not found"}), 404
-
+    first_model = models[0]
     label_category = LabelCategory.find_by_id(first_model.label_category_id)
     if not label_category:
         return (
@@ -326,9 +330,9 @@ def plot_test_predictions(id):
     is_survival = label_category.label_type == "Survival"
 
     if is_survival:
-        return _get_survival_predictions_data(model_ids, "test")
+        return _get_survival_predictions_data(models, "test")
     else:
-        return _get_classification_predictions_data(model_ids, "test")
+        return _get_classification_predictions_data(models, "test")
 
 
 @bp.route("/models/<id>/plot-train-predictions", methods=["GET", "POST"])
@@ -354,15 +358,12 @@ def plot_train_predictions(id):
     model_ids = [int(mid) for mid in model_ids]
     print("Final model_ids:", model_ids)  # Debug print
 
-    _, error = _find_scoped_models(model_ids)
+    models, error = _find_scoped_models(model_ids)
     if error is not None:
         return error
 
     # Check model type from first model to determine plot type
-    first_model = Model.find_by_id(model_ids[0])
-    if not first_model:
-        return jsonify({"error": f"Model {model_ids[0]} not found"}), 404
-
+    first_model = models[0]
     label_category = LabelCategory.find_by_id(first_model.label_category_id)
     if not label_category:
         return (
@@ -374,17 +375,17 @@ def plot_train_predictions(id):
     is_survival = label_category.label_type == "Survival"
 
     if is_survival:
-        return _get_survival_predictions_data(model_ids, "train")
+        return _get_survival_predictions_data(models, "train")
     else:
-        return _get_classification_predictions_data(model_ids, "train")
+        return _get_classification_predictions_data(models, "train")
 
 
-def _get_classification_predictions_data(model_ids, data_type="test"):
+def _get_classification_predictions_data(models, data_type="test"):
     """
     Helper function to extract classification prediction data for frontend plotting.
 
     Args:
-        model_ids: List of model IDs
+        models: Models (already loaded and ownership-checked)
         data_type: 'test' or 'train'
 
     Returns:
@@ -392,10 +393,8 @@ def _get_classification_predictions_data(model_ids, data_type="test"):
     """
     models_data = []
 
-    for model_id in model_ids:
-        model = Model.find_by_id(model_id)
-        if not model:
-            return jsonify({"error": f"Model {model_id} not found"}), 404
+    for model in models:
+        model_id = model.id
 
         # Get the appropriate predictions based on data_type
         if data_type == "test":
@@ -457,12 +456,12 @@ def _get_classification_predictions_data(model_ids, data_type="test"):
     return jsonify(models_data)
 
 
-def _get_survival_predictions_data(model_ids, data_type="test"):
+def _get_survival_predictions_data(models, data_type="test"):
     """
     Helper function to extract survival prediction data for frontend plotting.
 
     Args:
-        model_ids: List of model IDs
+        models: Models (already loaded and ownership-checked)
         data_type: 'test' or 'train'
 
     Returns:
@@ -470,10 +469,8 @@ def _get_survival_predictions_data(model_ids, data_type="test"):
     """
     models_data = []
 
-    for model_id in model_ids:
-        model = Model.find_by_id(model_id)
-        if not model:
-            return jsonify({"error": f"Model {model_id} not found"}), 404
+    for model in models:
+        model_id = model.id
 
         # Get the appropriate predictions based on data_type
         if data_type == "test":
@@ -534,21 +531,19 @@ def _get_survival_predictions_data(model_ids, data_type="test"):
     return jsonify(models_data)
 
 
-def process_single_model_roc(model_id, data_type="test"):
+def process_single_model_roc(model, data_type="test"):
     """
     Helper function to process ROC curve for a single model.
 
     Args:
-        model_id: Integer model ID
+        model: Model (already loaded and ownership-checked)
         data_type: 'test' or 'train'
 
     Returns:
         Dictionary with ROC data or None if failed
     """
+    model_id = model.id
     try:
-        model = Model.find_by_id(model_id)
-        if not model:
-            return None
 
         # Select prediction data based on type
         if data_type == "test":
@@ -720,16 +715,17 @@ def get_roc_curve_test_data(id):
         if len(model_ids) > 10:
             return jsonify({"error": "Maximum 10 models allowed for comparison"}), 400
 
-        _, error = _find_scoped_models(model_ids)
+        models, error = _find_scoped_models(model_ids)
         if error is not None:
             return error
 
         roc_data = []
 
         # Process each model using your existing helper function
-        for model_id in model_ids:
+        for model in models:
+            model_id = model.id
             try:
-                model_roc = process_single_model_roc(model_id, data_type="test")
+                model_roc = process_single_model_roc(model, data_type="test")
                 if model_roc:
                     roc_data.append(model_roc)
                 else:
@@ -806,15 +802,16 @@ def get_roc_curve_train_data(id):
         if len(model_ids) > 10:
             return jsonify({"error": "Maximum 10 models allowed for comparison"}), 400
 
-        _, error = _find_scoped_models(model_ids)
+        models, error = _find_scoped_models(model_ids)
         if error is not None:
             return error
 
         roc_data = []
 
-        for model_id in model_ids:
+        for model in models:
+            model_id = model.id
             try:
-                model_roc = process_single_model_roc(model_id, data_type="train")
+                model_roc = process_single_model_roc(model, data_type="train")
                 if model_roc:
                     roc_data.append(model_roc)
                 else:

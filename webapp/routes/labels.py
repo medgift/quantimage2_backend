@@ -24,16 +24,16 @@ def labels(label_category_id):
 
     if request.method == "POST":
         return save_labels(
-            label_category_id,
+            category,
             request.json["label_map"],
             request.json["pos_label"] if "pos_label" in request.json else None,
         )
 
     if request.method == "PATCH":
-        return edit_label_category(label_category_id, request.json["name"])
+        return edit_label_category(category, request.json["name"])
 
     if request.method == "DELETE":
-        return delete_label_category(label_category_id)
+        return delete_label_category(category)
 
 
 @bp.route("/labels/patients_from_label_category/<label_category_id>", methods=["GET"])
@@ -68,9 +68,7 @@ def save_label_category(album_id, label_type, name, user_id):
     return jsonify(new_category.to_dict())
 
 
-def edit_label_category(label_category_id, name):
-    category = LabelCategory.find_by_id(label_category_id)
-
+def edit_label_category(category, name):
     category.name = name
 
     category.save_to_db()
@@ -78,21 +76,17 @@ def edit_label_category(label_category_id, name):
     return jsonify(category.to_dict())
 
 
-def delete_label_category(label_category_id):
-    category = LabelCategory.find_by_id(label_category_id)
-    if category is not None and category.locked_at is not None:
+def delete_label_category(category):
+    if category.locked_at is not None:
         return jsonify({"error": "Outcome is locked by an analysis setup"}), 409
-    if (
-        category is not None
-        and AnalysisSetup.query.filter_by(label_category_id=category.id).count() > 0
-    ):
+    if AnalysisSetup.query.filter_by(label_category_id=category.id).count() > 0:
         return jsonify({"error": "Outcome is used by an analysis setup"}), 409
 
     # First, delete all labels associated with this category
-    Label.query.filter_by(label_category_id=label_category_id).delete()
+    Label.query.filter_by(label_category_id=category.id).delete()
 
     # Then delete the category itself
-    category = LabelCategory.delete_by_id(label_category_id)
+    category = LabelCategory.delete_by_id(category.id)
 
     if category is None:
         return jsonify({"error": "Label category not found"}), 404
@@ -100,19 +94,16 @@ def delete_label_category(label_category_id):
     return jsonify(category.to_dict())
 
 
-def save_labels(label_category_id, labels_dict, pos_label):
-    category = LabelCategory.find_by_id(label_category_id)
-    if category is None:
-        return jsonify({"error": "Label category not found"}), 404
+def save_labels(category, labels_dict, pos_label):
     if category.locked_at is not None:
         # Locked setups were built on these labels: they must not change
         return jsonify({"error": "Outcome is locked by an analysis setup"}), 409
 
     labels_to_save = []
     for patient_id, label_content in labels_dict.items():
-        labels_to_save.append(Label(label_category_id, patient_id, label_content))
+        labels_to_save.append(Label(category.id, patient_id, label_content))
 
-    labels = Label.save_labels(label_category_id, labels_to_save)
+    labels = Label.save_labels(category.id, labels_to_save)
 
     # Define the positive label if defined
     if pos_label:
