@@ -2,6 +2,11 @@
 
 ## Changelog
 
+### 3.4.3
+
+- **MR submodalities merged into a single "MR" modality** — With `submodalities: true`, each MR series whose SeriesDescription contains ` --- <name>` must be stored as its own modality (`MR_T2MAP`, `MR_ADC`, …). The legacy okapy put the submodality into its `modality` column. The new okapy (`refactor/major-restructure`, used since 3.4) keeps `modality` as the bare DICOM modality (`MR`) and puts the submodality in `modality_key`. `store_features` still read `modality`, so every MR series of a patient was stored as one `MR` modality, and the feature values of the different submodalities overwrote each other. `store_features` now stores `modality_key`, falling back to `modality` when it is missing. **Extractions run with submodalities since the okapy switch have mixed MR features: re-extract them.** Extractions without submodalities, and those run before the switch, are unaffected.
+- **Deploy notes** — Image tags bumped to 3.4.3. No database migration. Restart `celery_extraction` (the shared package changed).
+
 ### 3.4.2
 
 - **IPCRidge scored with an inverted c-index (#57)** — `IPCRidge` predicts (log) survival time, where higher means longer survival, but the c-index treated every prediction as a risk score, so IPCRidge scored about 1 − its real c-index (≈0.3 instead of ≈0.7) and practically never won the survival grid search. When it did win, its test c-index, bootstrap values and feature importances were inverted. The grid-search scorer (`CIndexScorer`), the test-set bootstrap and the permutation feature importance now negate the predictions of estimators that sksurv marks as predicting time (`_predict_risk_score = False`), like sksurv's own `score()`. Per-patient risk scores shown to users were already correct and are unchanged. **Models already trained** with IPCRidge in their grid keep their stored metrics; retrain them if needed.
