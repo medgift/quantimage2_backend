@@ -2,7 +2,7 @@ import os
 from functools import wraps
 
 import requests
-from flask import abort, g
+from flask import abort, g, jsonify, request
 from jose import JWTError, ExpiredSignatureError
 from jose.exceptions import JWTClaimsError
 import numpy as np
@@ -155,3 +155,15 @@ def adjust_label_positions(x_positions, base_offset, min_distance=0.05):
                 y_offsets[real_idx] = -base_offset  # Flip offset
 
     return y_offsets
+
+
+def setup_id_query_param():
+    """``(setup_id, error_response)`` for the optional ``?setup_id=`` filter:
+    a value that is not an integer is a 400, not a silently ignored filter."""
+    raw = request.args.get("setup_id")
+    if raw is None or raw == "":
+        return None, None
+    try:
+        return int(raw), None
+    except ValueError:
+        return None, (jsonify({"error": "setup_id must be an integer"}), 400)

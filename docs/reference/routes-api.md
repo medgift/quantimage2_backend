@@ -50,11 +50,24 @@ def create_endpoint():
 | GET | `/extractions/<id>/feature-details` | Features as multipart (tabular + chart) |
 | GET | `/extractions/<id>/status` | Extraction progress |
 | GET | `/extractions/<id>/summary` | Overview: parsed config (per extracted modality, resolved like okapy), feature counts, study/split counts. Owner-only (404 otherwise), no patient IDs |
-| POST | `/models/<album_id>` | Train ML model |
-| GET | `/models/<album_id>` | List models for album |
-| POST | `/models/compare` | Compare two models (permutation test) |
+| POST | `/models/<album_id>` | Train ML model (requires `setup-id` of a locked setup; labels/split read from the DB) |
+| GET | `/models/<album_id>` | List models for album (`?setup_id=` filter) |
+| POST | `/models/compare` | Compare models of one setup (permutation test); 404 foreign model, 400 different setups |
 | GET/PATCH | `/albums/<album_id>` | Album metadata + ROIs |
 | GET | `/tasks/<task_id>/status` | Celery task status |
+
+**Analysis setups** (`routes/analysis_setups.py`, logic in `service/analysis_setups.py`; errors `{"error"}`, 404 for other users' objects):
+
+| Method | Route | Purpose |
+|---|---|---|
+| GET | `/analysis-setups/album/<album_id>` | Setups of the user's extractions in the album, newest first |
+| GET/POST | `/analysis-setups/extraction/<extraction_id>` | List / create a draft (`{name, label_category_id}`) |
+| GET/PATCH/DELETE | `/analysis-setups/<id>` | Read / edit (draft: name, outcome, split; locked: name only → else 409) / delete with collections, models and model files |
+| POST | `/analysis-setups/<id>/lock` | Validate and lock (removes unlabelled patients, locks the outcome) |
+| POST | `/analysis-setups/<id>/copy` | Copy to an extraction of the same album as a draft (`include_collections`) |
+| POST | `/feature-collections/<id>/copy` | Copy a collection into another locked setup of the same extraction |
+
+`/feature-collections/new` requires `setupID`; feature-details, summary and FDR accept an optional `setup_id`.
 
 **Clinical features** (multi-CSV; `album_id` is a query param, and feature IDs are namespaced `{file_id}::{name}`):
 

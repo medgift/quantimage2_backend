@@ -33,6 +33,7 @@ from service.feature_extraction import (
 )
 
 from quantimage2_backend_common.models import (
+    AnalysisSetup,
     FeatureExtraction,
     Label,
     Album,
@@ -82,16 +83,36 @@ def extraction_by_id(id):
         return jsonify(format_extraction(feature_extraction, tasks=True))
 
 
+def _requested_setup(extraction):
+    """``(setup, error_response)`` for the optional ``?setup_id=`` of an
+    extraction route: a setup that isn't the user's or isn't on ``extraction``
+    (or a non-integer ID) is a 404."""
+    if "setup_id" not in request.args:
+        return None, None
+    setup = AnalysisSetup.find_owned(request.args.get("setup_id", type=int), g.user)
+    if (
+        extraction is None
+        or setup is None
+        or setup.feature_extraction_id != extraction.id
+    ):
+        return None, (jsonify({"error": "Analysis setup not found"}), 404)
+    return setup, None
+
+
 # Overview of an extraction: configuration choices, features and dataset counts
 @bp.route("/extractions/<int:extraction_id>/summary")
 def extraction_summary(extraction_id):
-    feature_extraction = FeatureExtraction.find_by_id(extraction_id)
-
     # 404 (not 403) for another user's extraction, so IDs cannot be probed
-    if feature_extraction is None or feature_extraction.user_id != g.user:
+    feature_extraction = FeatureExtraction.find_owned(extraction_id, g.user)
+    if feature_extraction is None:
         return jsonify({"error": "Feature extraction not found"}), 404
 
-    return jsonify(build_extraction_summary(feature_extraction))
+    # Optional analysis setup: its split replaces the extraction's
+    setup, error = _requested_setup(feature_extraction)
+    if error is not None:
+        return error
+
+    return jsonify(build_extraction_summary(feature_extraction, setup=setup))
 
 
 # Cancel a feature extraction in progress
@@ -155,11 +176,23 @@ def cancel_extraction(id):
             {"extraction_id": extraction_id},
         )
 
+    # Outcomes of the extraction's analysis setups (cascade-deleted by the DB
+    # below): unlock those no other locked setup uses anymore
+    from service.analysis_setups import unlock_outcome_if_unused
+
+    setup_outcomes = {
+        s.label_category
+        for s in AnalysisSetup.query.filter_by(feature_extraction_id=extraction_id)
+        if s.label_category is not None
+    }
+
     # Delete the feature extraction itself
     db.session.execute(
         db.text("DELETE FROM feature_extraction WHERE id = :extraction_id"),
         {"extraction_id": extraction_id},
     )
+    for outcome in setup_outcomes:
+        unlock_outcome_if_unused(outcome)
 
     db.session.commit()
     current_app.logger.info(f"Deleted feature extraction {extraction_id} from database")
@@ -229,8 +262,14 @@ def extraction_features_by_id(extraction_id):
 
     tic()
     extraction = FeatureExtraction.find_by_id(extraction_id)
+
+    # Optional analysis setup: its outcome and training patients drive the
+    # ranking instead of the album's current outcome
+    setup, error = _requested_setup(extraction)
+    if error is not None:
+        return error
+
     album = Album.find_by_album_id(extraction.album_id)
-    album_outcome = AlbumOutcome.find_by_album_user_id(extraction.album_id, g.user)
     logger.debug("DB lookups took %.3fs", toc())
 
     # studies is only needed on a cache miss — get_features_cache_or_db handles it internally
@@ -241,10 +280,20 @@ def extraction_features_by_id(extraction_id):
     label_category = None
     labels = []
 
-    # Get labels (if current outcome is defined for this user)
-    if album_outcome and album_outcome.outcome_id:
-        label_category = LabelCategory.find_by_id(album_outcome.outcome_id)
-        labels = Label.find_by_label_category(label_category.id)
+    if setup is not None:
+        if setup.label_category is not None:
+            label_category = setup.label_category
+            labels = Label.find_by_label_category(label_category.id)
+            # A draft without a split yet (empty list) ranks on every patient
+            if setup.training_patients:
+                training = set(setup.training_patients)
+                labels = [l for l in labels if l.patient_id in training]
+    else:
+        # Get labels (if current outcome is defined for this user)
+        album_outcome = AlbumOutcome.find_by_album_user_id(extraction.album_id, g.user)
+        if album_outcome and album_outcome.outcome_id:
+            label_category = LabelCategory.find_by_id(album_outcome.outcome_id)
+            labels = Label.find_by_label_category(label_category.id)
 
     # Run all CPU-bound pandas work in a real OS thread via tpool.execute.
     # This yields the eventlet hub so other concurrent greenlets (other users)

@@ -4,6 +4,8 @@ from zipfile import ZipFile, ZIP_DEFLATED
 from flask import Blueprint, jsonify, request, g, Response
 
 from quantimage2_backend_common.models import (
+    AnalysisSetup,
+    NAME_MAX_LENGTH,
     FeatureExtraction,
     FeatureCollection,
 )
@@ -13,6 +15,7 @@ from quantimage2_backend_common.const import (
     FIRSTORDER_REPLACEMENT_INTENSITY,
     FIRSTORDER_PYRADIOMICS_PREFIX,
 )
+from service.analysis_setups import copy_name
 from service.feature_extraction import get_studies_from_album, get_album_details
 from service.feature_transformation import (
     MODALITY_FIELD,
@@ -20,7 +23,7 @@ from service.feature_transformation import (
     transform_studies_collection_features_to_df,
     make_album_collection_file_name,
 )
-from .utils import validate_decorate
+from .utils import validate_decorate, setup_id_query_param
 
 # Define blueprint
 bp = Blueprint("feature_collections", __name__)
@@ -31,17 +34,57 @@ def before_request():
     validate_decorate(request)
 
 
+# Collection fields a client may change; the split and setup are fixed
+PATCHABLE_COLLECTION_FIELDS = {"name", "feature_ids"}
+
+
+def _check_target_setup(setup, extraction_id):
+    """Error response if ``setup`` cannot receive collections of ``extraction_id``."""
+    if setup is None:
+        return jsonify({"error": "Analysis setup not found"}), 404
+    # str(): the extraction ID may come from a JSON body as int or string
+    if str(setup.feature_extraction_id) != str(extraction_id):
+        return (
+            jsonify(
+                {"error": "Analysis setup belongs to a different feature extraction"}
+            ),
+            400,
+        )
+    if setup.is_unassigned or not setup.is_locked:
+        return (
+            jsonify({"error": "Analysis setup must be locked to hold collections"}),
+            409,
+        )
+    return None
+
+
 @bp.route("/feature-collections/new", methods=["POST"])
 def feature_collections_new():
     if request.method == "POST":
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict):
+            return jsonify({"error": "A JSON object body is required"}), 400
+        missing = [
+            key
+            for key in ("setupID", "featureExtractionID", "name", "featureIDs")
+            if body.get(key) is None
+        ]
+        if missing:
+            return jsonify({"error": f"Missing fields: {', '.join(missing)}"}), 400
+
+        setup_id = body["setupID"]
+        feature_extraction_id = body["featureExtractionID"]
+        setup = AnalysisSetup.find_owned(setup_id, g.user)
+        error = _check_target_setup(setup, feature_extraction_id)
+        if error is not None:
+            return error
+
+        # The split is taken from the setup; body split fields are ignored
         collection = save_feature_collection_new(
-            request.json["featureExtractionID"],
-            request.json["name"],
-            request.json["featureIDs"],
-            request.json["dataSplittingType"],
-            request.json["trainTestSplitType"],
-            request.json["trainingPatients"],
-            request.json["testPatients"],
+            feature_extraction_id,
+            body["name"],
+            body["featureIDs"],
+            setup,
         )
 
         return jsonify(collection.format_collection(with_values=True))
@@ -49,11 +92,43 @@ def feature_collections_new():
 
 @bp.route("/feature-collections/extraction/<extraction_id>")
 def feature_collections_by_extraction(extraction_id):
-    collections = FeatureCollection.find_by_extraction(extraction_id)
+    if FeatureExtraction.find_owned(extraction_id, g.user) is None:
+        return jsonify({"error": "Feature extraction not found"}), 404
+
+    setup_id, error = setup_id_query_param()
+    if error is not None:
+        return error
+    collections = FeatureCollection.find_by_extraction(extraction_id, setup_id=setup_id)
 
     # TODO - Maybe have another route for this, that returns just the collection objects (more standard)
     serialized_collections = list(map(lambda c: c.format_collection(), collections))
     return jsonify(serialized_collections)
+
+
+@bp.route("/feature-collections/<feature_collection_id>/copy", methods=["POST"])
+def copy_feature_collection(feature_collection_id):
+    collection = FeatureCollection.find_owned(feature_collection_id, g.user)
+    if collection is None:
+        return jsonify({"error": "Feature collection not found"}), 404
+
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify({"error": "A JSON object body is required"}), 400
+    setup = AnalysisSetup.find_owned(body.get("setup_id"), g.user)
+    error = _check_target_setup(setup, collection.feature_extraction_id)
+    if error is not None:
+        return error
+
+    # Models are not copied: they were trained in the source setup
+    copied = FeatureCollection.in_setup(
+        copy_name(collection.name),
+        collection.feature_extraction_id,
+        list(collection.feature_ids),
+        setup,
+    )
+    copied.save_to_db()
+
+    return jsonify(copied.format_collection(with_values=True)), 201
 
 
 @bp.route(
@@ -129,35 +204,22 @@ def download_collection_by_id(feature_collection_id):
     )
 
 
-def save_feature_collection_new(
-    feature_extraction_id,
-    name,
-    feature_ids,
-    data_splitting_type,
-    train_test_split_type,
-    training_patients,
-    test_patients,
-):
-    collection, created = FeatureCollection.get_or_create(
-        criteria={
-            "name": name,
-            "feature_extraction_id": feature_extraction_id,
-            "feature_ids": feature_ids,
-            "data_splitting_type": data_splitting_type,
-            "train_test_split_type": train_test_split_type,
-            "training_patients": training_patients,
-            "test_patients": test_patients,
-        },
-        defaults={
-            "name": name,
-            "feature_extraction_id": feature_extraction_id,
-            "feature_ids": feature_ids,
-            "data_splitting_type": data_splitting_type,
-            "train_test_split_type": train_test_split_type,
-            "training_patients": training_patients,
-            "test_patients": test_patients,
-        },
-    )
+def save_feature_collection_new(feature_extraction_id, name, feature_ids, setup):
+    # The same selection saved twice in one setup is deduplicated; the split
+    # is fixed by the (locked) setup, so it needs no separate criterion.
+    # feature_ids is compared in Python: MySQL never matches a JSON column
+    # against a bound string, so an SQL equality filter would never dedupe.
+    candidates = FeatureCollection.query.filter_by(
+        name=name,
+        feature_extraction_id=feature_extraction_id,
+        setup_id=setup.id,
+    ).all()
+    collection = next((c for c in candidates if c.feature_ids == feature_ids), None)
+    if collection is None:
+        collection = FeatureCollection.in_setup(
+            name, feature_extraction_id, feature_ids, setup
+        )
+        collection.save_to_db()
 
     return collection
 
@@ -176,7 +238,7 @@ def save_feature_collection(feature_extraction_id, name, feature_ids):
 
 
 def get_feature_collection(feature_collection_id):
-    collection = FeatureCollection.find_by_id(feature_collection_id)
+    collection = FeatureCollection.find_owned(feature_collection_id, g.user)
 
     if collection is None:
         return jsonify({"error": "Feature collection not found"}), 404
@@ -185,17 +247,51 @@ def get_feature_collection(feature_collection_id):
 
 
 def update_feature_collection(feature_collection_id):
-    collection = FeatureCollection.find_by_id(feature_collection_id)
+    collection = FeatureCollection.find_owned(feature_collection_id, g.user)
 
     if collection is None:
         return jsonify({"error": "Feature collection not found"}), 404
 
-    collection.update(**request.json)
+    changes = request.get_json(silent=True)
+    if not isinstance(changes, dict):
+        return jsonify({"error": "A JSON object body is required"}), 400
+    disallowed = sorted(set(changes) - PATCHABLE_COLLECTION_FIELDS)
+    if disallowed:
+        return (
+            jsonify(
+                {"error": f"Only name and feature_ids can be changed: {disallowed}"}
+            ),
+            400,
+        )
+
+    if "name" in changes and (
+        not isinstance(changes["name"], str)
+        or not changes["name"].strip()
+        or len(changes["name"]) > NAME_MAX_LENGTH
+    ):
+        return (
+            jsonify(
+                {
+                    "error": "name must be a non-empty string of at most "
+                    f"{NAME_MAX_LENGTH} characters"
+                }
+            ),
+            400,
+        )
+    if "feature_ids" in changes and (
+        not isinstance(changes["feature_ids"], list)
+        or not all(isinstance(f, str) for f in changes["feature_ids"])
+    ):
+        return jsonify({"error": "feature_ids must be a list of feature IDs"}), 400
+
+    collection.update(**changes)
 
     return jsonify(collection.format_collection(with_values=True))
 
 
 def delete_feature_collection(feature_collection_id):
+    if FeatureCollection.find_owned(feature_collection_id, g.user) is None:
+        return jsonify({"error": "Feature collection not found"}), 404
     deleted_collection = FeatureCollection.delete_by_id(feature_collection_id)
 
     if deleted_collection is None:

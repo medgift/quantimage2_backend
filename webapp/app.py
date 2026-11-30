@@ -42,6 +42,7 @@ from routes.navigation_history import bp as navigation_bp
 from routes.albums import bp as albums_bp
 from routes.clinical_features import bp as clinical_features_bp
 from routes.FDR import bp as fdr_bp
+from routes.analysis_setups import bp as analysis_setups_bp
 
 print("App is Starting!")
 
@@ -155,6 +156,7 @@ def setup_app(app):
         app.register_blueprint(albums_bp)
         app.register_blueprint(clinical_features_bp)
         app.register_blueprint(fdr_bp)
+        app.register_blueprint(analysis_setups_bp)
 
 
 if __name__ == "__main__":

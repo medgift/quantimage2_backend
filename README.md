@@ -2,6 +2,28 @@
 
 ## Changelog
 
+### 3.5.0
+
+- **Analysis setups (#61)** — New entity `AnalysisSetup` (table `analysis_setup`): one outcome (label category) plus one data split on one extraction, per user, frozen by an explicit **Lock**. Feature collections and models now belong to a setup (`setup_id` on `feature_collection` and `model`), so models trained on different splits or labels are no longer compared side by side (in prod, 21% of the collections with models held models trained on 2–8 different splits). New blueprint `routes/analysis_setups.py`:
+  - `GET /analysis-setups/album/<album_id>`, `GET|POST /analysis-setups/extraction/<extraction_id>`, `GET|PATCH|DELETE /analysis-setups/<id>`, `POST /analysis-setups/<id>/lock`, `POST /analysis-setups/<id>/copy` (to the same or another extraction of the album; `include_collections` copies collections with the feature IDs that exist in the target).
+  - A draft's name, outcome and split are editable; once locked only the name. **Lock** removes patients without a complete label (`Outcome`, or `Time` + `Event`, not empty/`Undefined`) from the lists and reports how many (`removed_unlabelled_patients`); a full-dataset setup locks on every labelled patient of the extraction. Locking also locks the outcome's labels (`label_category.locked_at`): saving labels or deleting the outcome then returns 409 (renaming stays allowed). Deleting a setup deletes its collections, models and model files, and unlocks the outcome when no other locked setup uses it.
+  - `POST /feature-collections/new` requires `setupID` of a locked setup (the split comes from the setup); new `POST /feature-collections/<id>/copy`; `PATCH` accepts only `name`, `feature_ids`; listing takes `?setup_id=`.
+  - **Training** (`POST /models/<album_id>`) requires `setup-id` of a locked setup: outcome, split, patients **and labels are read from the DB**, never from the request body. `training-id` is now `train_{extraction}_s{setup}[_{collection}]`. Model JSON gains `setup_id`, `label_category_id`.
+  - **Compare / compare-data / ROC / prediction plots**: 404 for models of another user, 400 when the models belong to different setups; `compare-data` returns `warnings.different_split_model_ids` (legacy setups with mixed splits).
+  - Feature-details, the extraction summary and FDR accept an optional `setup_id` (the setup's outcome, split and DB labels); without it they behave as before.
+  - Ownership checks (404) added to the label routes and to collection get/patch/delete.
+  - `PATCH /analysis-setups/<id>` clearing both `training_patients` and `test_patients` (null) resets `train_test_split_type` to `automatic` unless the request sets it. `DELETE /labels/<id>` on an outcome used by setups returns 409 naming them.
+- **Timestamps in UTC** — All `created_at` / `updated_at` / `locked_at` values in API responses now carry an explicit offset (`2026-11-30T15:24:05+00:00`). They were naive UTC, so browsers showed them in local time one or two hours early.
+- **Breaking API change** — Training and collection creation require a setup: deploy together with **frontend 3.5** (medgift/quantimage2-frontend#42).
+- **Deploy notes** — Image tags bumped to 3.5.0. **Database migration required**, with the script below (not alembic: revision files are per machine). Order matters: the new backend fails on collections/models until the new columns exist.
+  1. Back up the DB (`mysqldump`).
+  2. Stop the stack, pull/build the 3.5.0 images, and **before** starting the backend run `docker compose run --rm backend python -m scripts.migrate_analysis_setups --schema-only` (adds the `analysis_setup` table and the three nullable columns).
+  3. `... python -m scripts.migrate_analysis_setups --dry-run` and check the counts. Existing data is sorted into one locked **legacy** setup per (extraction, outcome) that has models (`mixed_splits` when its models used several splits; its split = the most recent model's), collections whose models span several outcomes are copied into each other outcome's setup, and collections without models (and models without outcome) go to one **Unassigned** setup per extraction. Expected on prod: 0 models left without a setup, about 3 collection copies, 57 collections Unassigned.
+  4. `... python -m scripts.migrate_analysis_setups` (idempotent: a second run reports all zeros). Then start the stack.
+  - On other dev machines, run the same script once (their `alembic upgrade head` won't create these columns).
+  - `scripts/prepare_class_users.py` now creates a locked setup per class user (only when the outcome check passes) and unlocks outcomes it no longer uses; the old split columns are still written for one release.
+  - **Rollback**: the 3.4.3 images run on the migrated DB (they ignore the new table and columns); restore the backup for a full rollback.
+
 ### 3.4.3
 
 - **MR submodalities merged into a single "MR" modality** — With `submodalities: true`, each MR series whose SeriesDescription contains ` --- <name>` must be stored as its own modality (`MR_T2MAP`, `MR_ADC`, …). The legacy okapy put the submodality into its `modality` column. The new okapy (`refactor/major-restructure`, used since 3.4) keeps `modality` as the bare DICOM modality (`MR`) and puts the submodality in `modality_key`. `store_features` still read `modality`, so every MR series of a patient was stored as one `MR` modality, and the feature values of the different submodalities overwrote each other. `store_features` now stores `modality_key`, falling back to `modality` when it is missing. **Extractions run with submodalities since the okapy switch have mixed MR features: re-extract them.** Extractions without submodalities, and those run before the switch, are unaffected.
