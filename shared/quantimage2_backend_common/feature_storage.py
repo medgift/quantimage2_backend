@@ -10,6 +10,9 @@ from quantimage2_backend_common.models import (
 
 OKAPY_PATIENT_ID_FIELD = "patient"
 OKAPY_MODALITY_FIELD = "modality"
+# Okapy's modality including the submodality parsed from SeriesDescription
+# (e.g. "MR_T2MAP"); "modality" itself is always the bare DICOM modality.
+OKAPY_MODALITY_KEY_FIELD = "modality_key"
 OKAPY_ROI_FIELD = "VOI"
 OKAPY_FEATURE_NAME_FIELD = "feature_name"
 OKAPY_FEATURE_VALUE_FIELD = "feature_value"
@@ -29,6 +32,21 @@ def to_real_value(value):
     return value
 
 
+def stored_modalities(features):
+    """Return the modality name to store for each feature row.
+
+    Uses okapy's ``modality_key`` (e.g. ``MR_T2MAP`` when submodalities are
+    enabled), so each MR submodality gets its own modality. Storing the bare
+    ``modality`` would merge every MR series of a patient into one ``MR``
+    modality whose feature values overwrite each other. Falls back to
+    ``modality`` when the column is missing or empty.
+    """
+    modality = features[OKAPY_MODALITY_FIELD]
+    if OKAPY_MODALITY_KEY_FIELD not in features.columns:
+        return modality
+    return features[OKAPY_MODALITY_KEY_FIELD].fillna(modality)
+
+
 def store_features(feature_extraction_task_id, feature_extraction_id, features):
 
     feature_extraction = FeatureExtraction.find_by_id(feature_extraction_id)
@@ -41,7 +59,8 @@ def store_features(feature_extraction_task_id, feature_extraction_id, features):
         return
 
     # Store or retrieve metadata (modalities, ROIs & feature definitions) first
-    modalities = list(features[OKAPY_MODALITY_FIELD].unique())
+    row_modalities = stored_modalities(features)
+    modalities = list(row_modalities.unique())
     modality_instances = store_extraction_associations(
         Modality, modalities, feature_extraction.modalities
     )
@@ -68,12 +87,12 @@ def store_features(feature_extraction_task_id, feature_extraction_id, features):
     feature_value_instances = []
 
     # Build instances to save in bulk
-    for idx, row in features.iterrows():
+    for (_, row), modality in zip(features.iterrows(), row_modalities):
         feature_value_instance = {
             "value": to_real_value(row[OKAPY_FEATURE_VALUE_FIELD]),
             "feature_definition_id": definitions_map[row[OKAPY_FEATURE_NAME_FIELD]],
             "feature_extraction_task_id": feature_extraction_task_id,
-            "modality_id": modalities_map[row[OKAPY_MODALITY_FIELD]],
+            "modality_id": modalities_map[modality],
             "roi_id": rois_map[row[OKAPY_ROI_FIELD]],
         }
 
