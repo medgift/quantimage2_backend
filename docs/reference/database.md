@@ -53,9 +53,10 @@ class MyModel(BaseModel, db.Model):
 | `FeatureDefinition` | `feature_definition` | Feature name registry |
 | `Modality` | `modality` | CT, PET, MR, etc. |
 | `ROI` | `roi` | GTV_T, GTV_N, etc. |
-| `FeatureCollection` | `feature_collection` | User-defined feature subset |
-| `Model` | `model` | Trained ML model record |
-| `LabelCategory` | `label_category` | Outcome definition (Classification/Survival) |
+| `AnalysisSetup` | `analysis_setup` | Outcome + data split on one extraction, per user; `kind` standard/legacy/unassigned; locked by `locked_at` |
+| `FeatureCollection` | `feature_collection` | User-defined feature subset; belongs to a setup (`setup_id`, CASCADE) |
+| `Model` | `model` | Trained ML model record; belongs to a setup (`setup_id`, CASCADE) |
+| `LabelCategory` | `label_category` | Outcome definition (Classification/Survival); `locked_at` freezes its labels while a locked setup uses it |
 | `Label` | `label` | Patient outcome values |
 | `ClinicalFeatureFile` | `clinical_feature_file` | One uploaded clinical-features CSV per (user, album); owns its definitions (unique on user+album+name) |
 | `ClinicalFeatureDefinition` | `clinical_feature_definition` | Clinical feature schema (FK → `clinical_feature_file`, `ON DELETE CASCADE`) |
@@ -65,6 +66,21 @@ Clinical features support multiple CSVs per album: feature IDs are namespaced
 `{clinical_feature_file_id}::{name}` (`CLINICAL_FEATURE_ID_SEPARATOR` in `const.py`) so the same
 column name in two files maps to two distinct columns. Deleting a file cascades to its
 definitions and their values via the DB foreign keys.
+
+**Analysis setups (3.5).** A collection or model belongs to exactly one `AnalysisSetup`
+(`setup_id` is nullable at DB level only for rows the backfill could not place). Training and
+new collections require a locked setup. The split columns still present on
+`feature_extraction` / `feature_collection` are legacy (kept for one release, written from the
+setup for new collections). Schema + data migration: `webapp/scripts/migrate_analysis_setups.py`
+(`--schema-only`, `--dry-run`), which calls the idempotent, dialect-neutral
+`backfill_analysis_setups(connection, dry_run=False)` in
+`shared/quantimage2_backend_common/analysis_setup_backfill.py`. Note: `app.py` runs
+`db.create_all()` at boot, which creates new **tables** but never adds **columns** to existing
+ones.
+
+Ownership helpers: `AnalysisSetup.find_owned`, `FeatureExtraction.find_owned`,
+`FeatureCollection.find_owned` (owned through its extraction) return `None` for missing or
+foreign rows; routes answer 404.
 
 ### Database Connection
 
