@@ -12,6 +12,8 @@
   - **Compare / compare-data / ROC / prediction plots**: 404 for models of another user, 400 when the models belong to different setups; `compare-data` returns `warnings.different_split_model_ids` (legacy setups with mixed splits).
   - Feature-details, the extraction summary and FDR accept an optional `setup_id` (the setup's outcome, split and DB labels); without it they behave as before.
   - Ownership checks (404) added to the label routes and to collection get/patch/delete.
+  - `PATCH /analysis-setups/<id>` clearing both `training_patients` and `test_patients` (null) resets `train_test_split_type` to `automatic` unless the request sets it. `DELETE /labels/<id>` on an outcome used by setups returns 409 naming them.
+- **Timestamps in UTC** — All `created_at` / `updated_at` / `locked_at` values in API responses now carry an explicit offset (`2026-11-30T15:24:05+00:00`). They were naive UTC, so browsers showed them in local time one or two hours early.
 - **Breaking API change** — Training and collection creation require a setup: deploy together with **frontend 3.5** (medgift/quantimage2-frontend#42).
 - **Deploy notes** — Image tags bumped to 3.5.0. **Database migration required**, with the script below (not alembic: revision files are per machine). Order matters: the new backend fails on collections/models until the new columns exist.
   1. Back up the DB (`mysqldump`).

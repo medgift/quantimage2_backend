@@ -77,10 +77,24 @@ def edit_label_category(category, name):
 
 
 def delete_label_category(category):
+    setup_names = [
+        setup.name
+        for setup in AnalysisSetup.query.filter_by(
+            label_category_id=category.id
+        ).order_by(AnalysisSetup.name)
+    ]
+    if setup_names:
+        return (
+            jsonify(
+                {
+                    "error": "Outcome is used by analysis setup(s): "
+                    + ", ".join(setup_names)
+                }
+            ),
+            409,
+        )
     if category.locked_at is not None:
         return jsonify({"error": "Outcome is locked by an analysis setup"}), 409
-    if AnalysisSetup.query.filter_by(label_category_id=category.id).count() > 0:
-        return jsonify({"error": "Outcome is used by an analysis setup"}), 409
 
     # First, delete all labels associated with this category
     Label.query.filter_by(label_category_id=category.id).delete()

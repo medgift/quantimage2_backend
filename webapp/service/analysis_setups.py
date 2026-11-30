@@ -237,6 +237,13 @@ def patch_setup(setup_id, body, user_id) -> AnalysisSetup:
     for key in ("training_patients", "test_patients"):
         if key in body:
             changes[key] = _validate_patient_list(body[key], key)
+    # Clearing the split means a new random split: it can't stay "manual"
+    split_cleared = all(
+        key in changes and changes[key] is None
+        for key in ("training_patients", "test_patients")
+    )
+    if split_cleared and "train_test_split_type" not in changes:
+        changes["train_test_split_type"] = "automatic"
 
     non_name = set(body) - {"name"}
     if non_name and setup.is_unassigned:
