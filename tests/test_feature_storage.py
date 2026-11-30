@@ -198,6 +198,75 @@ class TestStoreFeatures:
         )
         assert all(isinstance(v, float) for v in values)
 
+    def _stored_by_modality(self, task_id):
+        from quantimage2_backend_common.models import FeatureValue, Modality
+
+        names = {m.id: m.name for m in Modality.query.all()}
+        return {
+            names[fv.modality_id]: fv.value
+            for fv in FeatureValue.query.filter_by(
+                feature_extraction_task_id=task_id
+            ).all()
+        }
+
+    def test_store_features_keeps_submodalities(self, app, db_session):
+        """Okapy's bare ``modality`` is "MR" for every MR series; the submodality
+        lives in ``modality_key``. Each submodality must be its own modality,
+        otherwise all MR series collapse into one "MR" (regression)."""
+        from quantimage2_backend_common.feature_storage import store_features
+        from quantimage2_backend_common.models import FeatureExtraction
+
+        extraction, task = self._create_extraction(db_session)
+
+        # Shape of okapy's long-format output; the duplicate index labels mimic
+        # a DataFrame concatenated from several studies.
+        features_df = pd.DataFrame(
+            {
+                "patient_id": ["P1", "P1", "P1"],
+                "modality": ["CT", "MR", "MR"],
+                "submodality": [None, "T2MAP", "ADC"],
+                "modality_key": ["CT", "MR_T2MAP", "MR_ADC"],
+                "VOI": ["GTV", "GTV", "GTV"],
+                "feature_name": ["original_firstorder_Mean"] * 3,
+                "feature_value": [1.0, 2.0, 3.0],
+            },
+            index=[0, 0, 1],
+        )
+
+        store_features(task.id, extraction.id, features_df)
+
+        found = FeatureExtraction.find_by_id(extraction.id)
+        assert {m.name for m in found.modalities} == {"CT", "MR_T2MAP", "MR_ADC"}
+        assert self._stored_by_modality(task.id) == {
+            "CT": 1.0,
+            "MR_T2MAP": 2.0,
+            "MR_ADC": 3.0,
+        }
+
+    def test_store_features_missing_modality_key_falls_back(self, app, db_session):
+        """Rows without a ``modality_key`` value use the bare ``modality``."""
+        from quantimage2_backend_common.feature_storage import store_features
+
+        extraction, task = self._create_extraction(db_session)
+
+        features_df = pd.DataFrame(
+            {
+                "patient_id": ["P1", "P1"],
+                "modality": ["PT_FALLBACK", "MR"],
+                "modality_key": [None, "MR_FALLBACK"],
+                "VOI": ["GTV", "GTV"],
+                "feature_name": ["original_firstorder_Mean"] * 2,
+                "feature_value": [4.0, 5.0],
+            }
+        )
+
+        store_features(task.id, extraction.id, features_df)
+
+        assert self._stored_by_modality(task.id) == {
+            "PT_FALLBACK": 4.0,
+            "MR_FALLBACK": 5.0,
+        }
+
 
 # ---------------------------------------------------------------------------
 # to_real_value
