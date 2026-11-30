@@ -49,8 +49,16 @@ class BaseModel(db.Model):
 
     @staticmethod
     def _serialize_dt(dt: Optional[datetime.datetime]) -> Optional[str]:
-        """Convert a datetime to an ISO-format string for JSON serialization."""
-        return dt.isoformat() if dt is not None else None
+        """ISO string with an explicit UTC offset (``...+00:00``).
+
+        Datetimes are stored naive in UTC (``_utcnow``); without the offset
+        browsers would read them as local time.
+        """
+        if dt is None:
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc).isoformat()
 
     @classmethod
     def find_by_id(cls, id):

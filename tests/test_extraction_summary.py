@@ -1321,7 +1321,7 @@ class TestSummaryRouteHappyPath:
             "dataset",
         }
         assert body["extraction_id"] == extraction_id
-        assert body["created_at"] == "2026-10-01T10:00:00"
+        assert body["created_at"] == "2026-10-01T10:00:00+00:00"
         assert body["config"] == EXPECTED_PETCT_CONFIG
         assert body["features"] == {
             "total": 8,
