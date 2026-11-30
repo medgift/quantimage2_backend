@@ -1,6 +1,6 @@
 from flask import Blueprint, jsonify, request, g
 
-from quantimage2_backend_common.models import Label, LabelCategory
+from quantimage2_backend_common.models import AnalysisSetup, Label, LabelCategory
 
 # Define blueprint
 from routes.utils import validate_decorate
@@ -15,6 +15,12 @@ def before_request():
 
 @bp.route("/labels/<label_category_id>", methods=("GET", "POST", "PATCH", "DELETE"))
 def labels(label_category_id):
+
+    if request.method in ("POST", "PATCH", "DELETE"):
+        # 404 (not 403) so a caller can't probe other users' outcomes
+        category = LabelCategory.find_by_id(label_category_id)
+        if category is None or category.user_id != g.user:
+            return jsonify({"error": "Label category not found"}), 404
 
     if request.method == "POST":
         return save_labels(
@@ -73,6 +79,15 @@ def edit_label_category(label_category_id, name):
 
 
 def delete_label_category(label_category_id):
+    category = LabelCategory.find_by_id(label_category_id)
+    if category is not None and category.locked_at is not None:
+        return jsonify({"error": "Outcome is locked by an analysis setup"}), 409
+    if (
+        category is not None
+        and AnalysisSetup.query.filter_by(label_category_id=category.id).count() > 0
+    ):
+        return jsonify({"error": "Outcome is used by an analysis setup"}), 409
+
     # First, delete all labels associated with this category
     Label.query.filter_by(label_category_id=label_category_id).delete()
 
@@ -86,6 +101,13 @@ def delete_label_category(label_category_id):
 
 
 def save_labels(label_category_id, labels_dict, pos_label):
+    category = LabelCategory.find_by_id(label_category_id)
+    if category is None:
+        return jsonify({"error": "Label category not found"}), 404
+    if category.locked_at is not None:
+        # Locked setups were built on these labels: they must not change
+        return jsonify({"error": "Outcome is locked by an analysis setup"}), 409
+
     labels_to_save = []
     for patient_id, label_content in labels_dict.items():
         labels_to_save.append(Label(label_category_id, patient_id, label_content))
@@ -93,9 +115,6 @@ def save_labels(label_category_id, labels_dict, pos_label):
     labels = Label.save_labels(label_category_id, labels_to_save)
 
     # Define the positive label if defined
-    category = LabelCategory.find_by_id(label_category_id)
-    if category is None:
-        return jsonify({"error": "Label category not found"}), 404
     if pos_label:
         category.pos_label = pos_label
     category.save_to_db()

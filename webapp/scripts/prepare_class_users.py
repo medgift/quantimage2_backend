@@ -10,10 +10,13 @@ For each user listed in the config file:
    - the outcomes match the reference outcomes CSV,
    - the clinical features match the reference clinical features CSV.
 3. Clean: delete all trained models (rows + joblib files), all feature
-   collections and every feature extraction except the latest one.
-4. Set a manual train/test split on the latest extraction: the patients of the
-   test patients CSV go to the test set, every other patient of the reference
-   outcomes CSV goes to training.
+   collections, all analysis setups and every feature extraction except the
+   latest one.
+4. Create a locked analysis setup on the latest extraction with the checked
+   outcome and a manual train/test split: the patients of the test patients CSV
+   go to the test set, every other patient of the reference outcomes CSV goes
+   to training. The outcome is locked too. The same split is also written on
+   the extraction itself (legacy columns, kept for one release).
 
 Run inside the backend container (its working directory is webapp/):
 
@@ -25,6 +28,7 @@ interactively. Paths in the config file are relative to the config file.
 """
 
 import argparse
+import datetime
 import getpass
 import os
 import shutil
@@ -41,6 +45,7 @@ from quantimage2_backend_common.const import (
     DATA_SPLITTING_TYPES,
     TRAIN_TEST_SPLIT_TYPES,
 )
+from service.analysis_setups import unlock_outcome_if_unused
 from service.clinical_features_dedup import (
     _values_equal,
     dedupe_definitions_by_name,
@@ -71,7 +76,9 @@ class UserReport:
     deleted_models: int = 0
     deleted_collections: int = 0
     deleted_extractions: int = 0
+    deleted_setups: int = 0
     split_set: bool = False
+    setup_created: bool = False
 
     @property
     def ok(self) -> bool:
@@ -321,6 +328,8 @@ def extraction_problem(db, extraction_id: int, expected_tasks: int) -> Optional[
 
 def prepare_user(report: UserReport, refs: dict, dry_run: bool):
     from quantimage2_backend_common.models import (
+        ANALYSIS_SETUP_KINDS,
+        AnalysisSetup,
         FeatureCollection,
         FeatureExtraction,
         Model,
@@ -391,12 +400,32 @@ def prepare_user(report: UserReport, refs: dict, dry_run: bool):
     collections = FeatureCollection.query.filter(
         FeatureCollection.feature_extraction_id.in_([e.id for e in extractions])
     ).all()
+    setups = AnalysisSetup.query.filter(
+        AnalysisSetup.user_id == user_id,
+        AnalysisSetup.feature_extraction_id.in_([e.id for e in extractions]),
+    ).all()
     report.deleted_models = len(models)
     report.deleted_collections = len(collections)
+    report.deleted_setups = len(setups)
     report.deleted_extractions = len(older)
+
+    # A setup needs an outcome whose labels match the reference: locking it
+    # freezes the labels, so a mismatch must be fixed first (then re-run).
+    # Otherwise only the legacy split is written.
+    create_setup = (
+        latest is not None and category is not None and not report.outcome_issues
+    )
+    if latest is not None and category is None:
+        report.errors.append("no outcome found: analysis setup not created")
+    elif latest is not None and report.outcome_issues:
+        report.errors.append(
+            "outcome labels differ from the reference: analysis setup not "
+            "created (fix the labels and re-run)"
+        )
 
     if dry_run:
         report.split_set = latest is not None
+        report.setup_created = create_setup
         return
 
     model_paths = [m.model_path for m in models]
@@ -405,6 +434,14 @@ def prepare_user(report: UserReport, refs: dict, dry_run: bool):
     for c in collections:
         db.session.delete(c)
     db.session.flush()
+    outcomes = {s.label_category for s in setups if s.label_category is not None}
+    for setup in setups:
+        db.session.delete(setup)
+    db.session.flush()
+    # Outcomes no locked setup uses anymore become editable again (also those
+    # the migration locked), so mismatching labels can be fixed and re-run
+    for outcome in outcomes:
+        unlock_outcome_if_unused(outcome)
     older_ids = [e.id for e in older]
     # Expunge before the raw DELETEs so the ORM doesn't try to touch them later
     for e in older:
@@ -418,8 +455,29 @@ def prepare_user(report: UserReport, refs: dict, dry_run: bool):
         latest.training_patients = refs["training"]
         latest.test_patients = refs["test"]
 
+    if create_setup:
+        now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+        db.session.add(
+            AnalysisSetup(
+                user_id=user_id,
+                feature_extraction_id=latest.id,
+                label_category_id=category.id,
+                name=category.name,
+                kind=ANALYSIS_SETUP_KINDS.STANDARD.value,
+                data_splitting_type=DATA_SPLITTING_TYPES.TRAINTESTSPLIT.value,
+                train_test_split_type=TRAIN_TEST_SPLIT_TYPES.MANUAL.value,
+                training_patients=refs["training"],
+                test_patients=refs["test"],
+                locked_at=now,
+            )
+        )
+        # Labels of an outcome used by a locked setup can't change anymore
+        if category.locked_at is None:
+            category.locked_at = now
+
     db.session.commit()
     report.split_set = latest is not None
+    report.setup_created = create_setup
 
     # Files only once the DB changes are committed
     for path in model_paths:
@@ -507,12 +565,18 @@ def print_report(reports: List[UserReport], dry_run: bool):
             print(
                 f"    {verb}: {r.deleted_models} models, "
                 f"{r.deleted_collections} collections, "
+                f"{r.deleted_setups} analysis setups, "
                 f"{r.deleted_extractions} older extractions"
             )
         if r.split_set:
             print(
                 f"    split on extraction {r.extraction_id}: "
                 f"{'would be set' if dry_run else 'set'}"
+            )
+        if r.setup_created:
+            print(
+                f"    locked analysis setup on extraction {r.extraction_id}: "
+                f"{'would be created' if dry_run else 'created'}"
             )
     failed = sum(not r.ok for r in reports)
     print(f"\n{len(reports) - failed}/{len(reports)} users OK")
@@ -542,8 +606,8 @@ def main(argv=None) -> int:
 
     if not args.dry_run and not args.yes:
         answer = input(
-            "This deletes all models, collections and older extractions of these "
-            "users. Continue? [y/N] "
+            "This deletes all models, collections, analysis setups and older "
+            "extractions of these users. Continue? [y/N] "
         )
         if answer.strip().lower() != "y":
             return 1
@@ -569,8 +633,8 @@ def main(argv=None) -> int:
                 db.session.rollback()
                 report.errors.append(f"{type(e).__name__}: {e} (nothing changed)")
                 report.deleted_models = report.deleted_collections = 0
-                report.deleted_extractions = 0
-                report.split_set = False
+                report.deleted_setups = report.deleted_extractions = 0
+                report.split_set = report.setup_created = False
             finally:
                 if args.dry_run:
                     db.session.rollback()

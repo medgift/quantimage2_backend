@@ -170,6 +170,7 @@ def train_model(
     random_seed,
     training_id,
     user_id,
+    setup_id=None,
 ):
     db.session.commit()
 
@@ -387,9 +388,20 @@ def train_model(
             label_category.id,
             feature_extraction_id,
             collection_id,
+            setup_id=setup_id,
         )
         tic()
-        db_model.save_to_db()
+        try:
+            db_model.save_to_db()
+        except Exception:
+            # e.g. the analysis setup was deleted during training: don't leave
+            # a model file without a row behind
+            db.session.rollback()
+            try:
+                os.unlink(model_path)
+            except FileNotFoundError:
+                pass
+            raise
         elapsed = toc()
         print(f"[TIMING] save_to_db took {elapsed:.2f}s")
 

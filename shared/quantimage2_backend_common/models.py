@@ -15,6 +15,7 @@ from ttictoc import tic, toc
 from quantimage2_backend_common.const import (
     featureIDMatcher,
     DATA_SPLITTING_TYPES,
+    MODEL_TYPES,
     TRAIN_TEST_SPLIT_TYPES,
 )
 from quantimage2_backend_common.kheops_utils import dicomFields
@@ -882,6 +883,15 @@ class FeatureCollection(BaseModel, db.Model):
         "FeatureExtraction", back_populates="collections"
     )
 
+    # Analysis setup this collection belongs to (nullable at DB level only for
+    # rows created before setups existed; the backfill assigns those)
+    setup_id = db.Column(
+        db.Integer,
+        ForeignKey("analysis_setup.id", ondelete="CASCADE", onupdate="CASCADE"),
+        nullable=True,
+    )
+    setup = db.relationship("AnalysisSetup", back_populates="collections")
+
     # Association to Models
     models = db.relationship("Model", cascade="all, delete")
 
@@ -897,6 +907,7 @@ class FeatureCollection(BaseModel, db.Model):
             "feature_ids": self.feature_ids,
             "training_patients": self.training_patients,
             "test_patients": self.test_patients,
+            "setup_id": self.setup_id,
         }
 
     def format_collection(self, with_values=False):
@@ -940,6 +951,180 @@ class FeatureCollection(BaseModel, db.Model):
             features.add(feature_name)
 
         return list(modalities), list(rois), list(features)
+
+
+def outcome_columns(label_type: str) -> List[str]:
+    """Label-content keys holding the outcome of a label category type."""
+    if label_type == MODEL_TYPES.CLASSIFICATION.value:
+        return ["Outcome"]
+    if label_type == MODEL_TYPES.SURVIVAL.value:
+        return ["Time", "Event"]
+    raise ValueError(f"Unknown label type: {label_type}")
+
+
+def is_complete_label(label_content: Any, label_type: str) -> bool:
+    """True when every outcome field of ``label_content`` has a real value
+    (present, not None, not empty and not "Undefined")."""
+    try:
+        columns = outcome_columns(label_type)
+    except ValueError:
+        return False
+    if not isinstance(label_content, dict):
+        return False
+    for column in columns:
+        value = label_content.get(column)
+        if value is None:
+            return False
+        if isinstance(value, str) and value.strip() in ("", "Undefined"):
+            return False
+    return True
+
+
+class ANALYSIS_SETUP_KINDS(Enum):
+    STANDARD = "standard"
+    LEGACY = "legacy"
+    UNASSIGNED = "unassigned"
+
+
+# Analysis setup: an outcome plus a data split on one extraction, frozen by an
+# explicit lock. Feature collections and models belong to a setup.
+class AnalysisSetup(BaseModel, db.Model):
+    __tablename__ = "analysis_setup"
+
+    # Owner (Keycloak ID)
+    user_id = db.Column(db.String(255), nullable=False)
+
+    feature_extraction_id = db.Column(
+        db.Integer,
+        ForeignKey("feature_extraction.id", ondelete="CASCADE", onupdate="CASCADE"),
+        nullable=False,
+    )
+    feature_extraction = db.relationship("FeatureExtraction")
+
+    # Outcome; an outcome referenced by a setup cannot be deleted
+    label_category_id = db.Column(
+        db.Integer,
+        ForeignKey("label_category.id", ondelete="RESTRICT", onupdate="CASCADE"),
+        nullable=True,
+    )
+    label_category = db.relationship("LabelCategory")
+
+    name = db.Column(db.String(255), nullable=False)
+
+    # standard | legacy | unassigned (ANALYSIS_SETUP_KINDS)
+    kind = db.Column(
+        db.String(255),
+        nullable=False,
+        default=ANALYSIS_SETUP_KINDS.STANDARD.value,
+    )
+
+    # Legacy setups only: its models were trained on more than one split
+    mixed_splits = db.Column(db.Boolean, nullable=False, default=False)
+
+    data_splitting_type = db.Column(
+        db.String(255),
+        nullable=False,
+        default=DATA_SPLITTING_TYPES.TRAINTESTSPLIT.value,
+    )
+    train_test_split_type = db.Column(
+        db.String(255),
+        nullable=False,
+        default=TRAIN_TEST_SPLIT_TYPES.AUTO.value,
+    )
+    training_patients = db.Column(db.JSON, nullable=True)
+    test_patients = db.Column(db.JSON, nullable=True)
+
+    locked_at = db.Column(db.DateTime, nullable=True)
+
+    copied_from_setup_id = db.Column(
+        db.Integer,
+        ForeignKey("analysis_setup.id", ondelete="SET NULL", onupdate="CASCADE"),
+        nullable=True,
+    )
+
+    collections = db.relationship(
+        "FeatureCollection", back_populates="setup", cascade="all, delete"
+    )
+    models = db.relationship("Model", back_populates="setup", cascade="all, delete")
+
+    @staticmethod
+    def split_key(data_splitting_type, training, test) -> tuple:
+        """Order-insensitive identity of a split: full-dataset splits are all
+        equal, train/test splits compare their sorted patient lists."""
+        if data_splitting_type == DATA_SPLITTING_TYPES.FULLDATASET.value:
+            return (DATA_SPLITTING_TYPES.FULLDATASET.value,)
+        return (
+            DATA_SPLITTING_TYPES.TRAINTESTSPLIT.value,
+            tuple(sorted(training or [])),
+            tuple(sorted(test or [])),
+        )
+
+    @property
+    def is_locked(self) -> bool:
+        return self.locked_at is not None
+
+    @property
+    def is_unassigned(self) -> bool:
+        return self.kind == ANALYSIS_SETUP_KINDS.UNASSIGNED.value
+
+    @classmethod
+    def find_owned(cls, setup_id, user_id) -> Optional["AnalysisSetup"]:
+        if setup_id is None or user_id is None:
+            return None
+        return cls.query.filter_by(id=setup_id, user_id=user_id).one_or_none()
+
+    @classmethod
+    def find_by_extraction(cls, extraction_id, user_id) -> List["AnalysisSetup"]:
+        return (
+            cls.query.filter_by(feature_extraction_id=extraction_id, user_id=user_id)
+            .order_by(cls.created_at.desc(), cls.id.desc())
+            .all()
+        )
+
+    @classmethod
+    def find_by_album(cls, album_id, user_id) -> List["AnalysisSetup"]:
+        return (
+            cls.query.join(
+                FeatureExtraction, cls.feature_extraction_id == FeatureExtraction.id
+            )
+            .filter(FeatureExtraction.album_id == album_id, cls.user_id == user_id)
+            .order_by(cls.created_at.desc(), cls.id.desc())
+            .all()
+        )
+
+    def to_dict(self):
+        n_collections = (
+            db.session.query(sqlalchemy.func.count(FeatureCollection.id))
+            .filter(FeatureCollection.setup_id == self.id)
+            .scalar()
+        )
+        n_models = (
+            db.session.query(sqlalchemy.func.count(Model.id))
+            .filter(Model.setup_id == self.id)
+            .scalar()
+        )
+        label_category = self.label_category
+        return {
+            "id": self.id,
+            "created_at": self._serialize_dt(self.created_at),
+            "updated_at": self._serialize_dt(self.updated_at),
+            "user_id": self.user_id,
+            "feature_extraction_id": self.feature_extraction_id,
+            "label_category_id": self.label_category_id,
+            "label_category": label_category.name if label_category else None,
+            "label_type": label_category.label_type if label_category else None,
+            "name": self.name,
+            "kind": self.kind,
+            "mixed_splits": bool(self.mixed_splits),
+            "data_splitting_type": self.data_splitting_type,
+            "train_test_split_type": self.train_test_split_type,
+            "training_patients": self.training_patients,
+            "test_patients": self.test_patients,
+            "locked_at": self._serialize_dt(self.locked_at),
+            "copied_from_setup_id": self.copied_from_setup_id,
+            "n_collections": n_collections,
+            "n_models": n_models,
+        }
 
 
 class ClinicalFeatureEncodings(Enum):
@@ -1286,6 +1471,7 @@ class Model(BaseModel, db.Model):
         label_category_id,
         feature_extraction_id,
         feature_collection_id=None,
+        setup_id=None,
     ):
         self.name = name
         self.best_algorithm = best_algorithm
@@ -1314,6 +1500,8 @@ class Model(BaseModel, db.Model):
         self.feature_extraction_id = feature_extraction_id
         if feature_collection_id is not None:
             self.feature_collection_id = feature_collection_id
+        if setup_id is not None:
+            self.setup_id = setup_id
 
     # Name of the model
     name = db.Column(db.String(255), nullable=False, unique=False)
@@ -1407,10 +1595,21 @@ class Model(BaseModel, db.Model):
     )
     feature_collection = db.relationship("FeatureCollection", back_populates="models")
 
+    # Relationship - Analysis setup (nullable at DB level only for rows created
+    # before setups existed; the backfill assigns those)
+    setup_id = db.Column(
+        db.Integer,
+        ForeignKey("analysis_setup.id", ondelete="CASCADE", onupdate="CASCADE"),
+        nullable=True,
+    )
+    setup = db.relationship("AnalysisSetup", back_populates="models")
+
     @classmethod
-    def find_by_album(cls, album_id, user_id):
-        instances = cls.query.filter_by(album_id=album_id, user_id=user_id).all()
-        return instances
+    def find_by_album(cls, album_id, user_id, setup_id=None):
+        query = cls.query.filter_by(album_id=album_id, user_id=user_id)
+        if setup_id is not None:
+            query = query.filter_by(setup_id=setup_id)
+        return query.all()
 
     @classmethod
     def find_by_user(cls, user_id):
@@ -1451,8 +1650,10 @@ class Model(BaseModel, db.Model):
             "album_id": self.album_id,
             "feature_extraction_id": self.feature_extraction_id,
             "feature_collection_id": self.feature_collection_id,
-            "type": self.label_category.label_type,
-            "label_category": self.label_category.name,
+            "setup_id": self.setup_id,
+            "label_category_id": self.label_category_id,
+            "type": self.label_category.label_type if self.label_category else None,
+            "label_category": self.label_category.name if self.label_category else None,
         }
 
 
@@ -1479,6 +1680,9 @@ class LabelCategory(BaseModel, db.Model):
 
     # User who created the label category
     user_id = db.Column(db.String(255), nullable=False, unique=False)
+
+    # Set when a setup using this outcome is locked: labels are frozen from then on
+    locked_at = db.Column(db.DateTime, nullable=True)
 
     # The labels of this category
     labels = db.relationship("Label")
@@ -1540,6 +1744,7 @@ class LabelCategory(BaseModel, db.Model):
             "name": self.name,
             "labels": list(map(lambda label: label.to_dict(), self.labels)),
             "pos_label": self.pos_label,
+            "locked_at": self._serialize_dt(self.locked_at),
         }
 
 

@@ -370,12 +370,14 @@ def task_status_message_from_result(task_result):
 
 
 # Get Training ID based on feature extration & (optionnally) collection IDs
-def get_training_id(feature_extraction_id, collection_id=None):
-    training_id = (
-        f"train_{feature_extraction_id}_{collection_id}"
-        if collection_id
-        else f"train_{feature_extraction_id}"
-    )
+def get_training_id(feature_extraction_id, collection_id=None, setup_id=None):
+    """``train_{extraction}[_s{setup}][_{collection}]``; the setup part keeps
+    the same collection trained in two setups from sharing a training ID."""
+    training_id = f"train_{feature_extraction_id}"
+    if setup_id is not None:
+        training_id += f"_s{setup_id}"
+    if collection_id:
+        training_id += f"_{collection_id}"
 
     return training_id
 

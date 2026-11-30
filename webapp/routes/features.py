@@ -33,6 +33,7 @@ from service.feature_extraction import (
 )
 
 from quantimage2_backend_common.models import (
+    AnalysisSetup,
     FeatureExtraction,
     Label,
     Album,
@@ -91,7 +92,14 @@ def extraction_summary(extraction_id):
     if feature_extraction is None or feature_extraction.user_id != g.user:
         return jsonify({"error": "Feature extraction not found"}), 404
 
-    return jsonify(build_extraction_summary(feature_extraction))
+    # Optional analysis setup: its split replaces the extraction's
+    setup = None
+    if "setup_id" in request.args:
+        setup = AnalysisSetup.find_owned(request.args.get("setup_id", type=int), g.user)
+        if setup is None or setup.feature_extraction_id != feature_extraction.id:
+            return jsonify({"error": "Analysis setup not found"}), 404
+
+    return jsonify(build_extraction_summary(feature_extraction, setup=setup))
 
 
 # Cancel a feature extraction in progress
@@ -229,6 +237,19 @@ def extraction_features_by_id(extraction_id):
 
     tic()
     extraction = FeatureExtraction.find_by_id(extraction_id)
+
+    # Optional analysis setup: its outcome and training patients drive the
+    # ranking instead of the album's current outcome
+    setup = None
+    if "setup_id" in request.args:
+        setup = AnalysisSetup.find_owned(request.args.get("setup_id", type=int), g.user)
+        if (
+            extraction is None
+            or setup is None
+            or setup.feature_extraction_id != extraction.id
+        ):
+            return jsonify({"error": "Analysis setup not found"}), 404
+
     album = Album.find_by_album_id(extraction.album_id)
     album_outcome = AlbumOutcome.find_by_album_user_id(extraction.album_id, g.user)
     logger.debug("DB lookups took %.3fs", toc())
@@ -241,8 +262,16 @@ def extraction_features_by_id(extraction_id):
     label_category = None
     labels = []
 
+    if setup is not None:
+        if setup.label_category is not None:
+            label_category = setup.label_category
+            labels = Label.find_by_label_category(label_category.id)
+            # A draft without a split yet (empty list) ranks on every patient
+            if setup.training_patients:
+                training = set(setup.training_patients)
+                labels = [l for l in labels if l.patient_id in training]
     # Get labels (if current outcome is defined for this user)
-    if album_outcome and album_outcome.outcome_id:
+    elif album_outcome and album_outcome.outcome_id:
         label_category = LabelCategory.find_by_id(album_outcome.outcome_id)
         labels = Label.find_by_label_category(label_category.id)
 

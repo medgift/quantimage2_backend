@@ -332,7 +332,9 @@ def load_extraction_config(extraction):
         return CONFIG_STATUS_INVALID, None
 
 
-def build_extraction_summary(extraction):
+def build_extraction_summary(extraction, setup=None):
+    """``setup`` (an AnalysisSetup of this extraction), when given, provides the
+    split reported under ``dataset`` instead of the extraction's own columns."""
     status, config_dict = load_extraction_config(extraction)
     extracted_modalities = sorted(m.name for m in extraction.modalities)
     summary_config = (
@@ -347,8 +349,9 @@ def build_extraction_summary(extraction):
     features["modalities"] = extracted_modalities
     features["rois"] = sorted(r.name for r in extraction.rois)
 
-    training_patients = extraction.training_patients
-    test_patients = extraction.test_patients
+    split_source = setup if setup is not None else extraction
+    training_patients = split_source.training_patients
+    test_patients = split_source.test_patients
 
     return {
         "extraction_id": extraction.id,
@@ -359,8 +362,8 @@ def build_extraction_summary(extraction):
             "studies": FeatureExtractionTask.query.filter_by(
                 feature_extraction_id=extraction.id
             ).count(),
-            "data_splitting_type": extraction.data_splitting_type,
-            "train_test_split_type": extraction.train_test_split_type,
+            "data_splitting_type": split_source.data_splitting_type,
+            "train_test_split_type": split_source.train_test_split_type,
             "training_patients": (
                 len(training_patients) if training_patients is not None else None
             ),

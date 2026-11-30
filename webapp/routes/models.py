@@ -10,10 +10,19 @@ import numpy as np
 from pathvalidate import sanitize_filename
 from sqlalchemy.orm import joinedload
 from flask import Blueprint, jsonify, request, g, make_response, Response
-from quantimage2_backend_common.models import Model, LabelCategory, Album, Label
+from quantimage2_backend_common.models import (
+    Model,
+    LabelCategory,
+    Album,
+    Label,
+    AnalysisSetup,
+    FeatureCollection,
+    FeatureExtraction,
+)
 from quantimage2_backend_common.utils import get_training_id, format_model
-from routes.utils import validate_decorate
+from routes.utils import validate_decorate, setup_id_query_param
 from service.feature_extraction import get_album_details
+from service.analysis_setups import setup_ground_truth
 from service.machine_learning import train_model, model_compare_permuation_test
 from sklearn.metrics import roc_curve
 
@@ -26,52 +35,151 @@ def before_request():
     validate_decorate(request)
 
 
+DIFFERENT_SETUPS_ERROR = "Models belong to different analysis setups"
+
+
+def _error(message, status):
+    return jsonify({"error": message}), status
+
+
+def _find_owned_extraction(extraction_id):
+    extraction = FeatureExtraction.find_by_id(extraction_id)
+    if extraction is None or extraction.user_id != g.user:
+        return None
+    return extraction
+
+
+def _validate_training_request(body):
+    """Return ``(setup, error_response)`` for a training request body."""
+    setup_id = body.get("setup-id")
+    if setup_id is None:
+        return None, _error("setup-id is required", 400)
+
+    setup = AnalysisSetup.find_owned(setup_id, g.user)
+    if setup is None:
+        return None, _error("Analysis setup not found", 404)
+
+    extraction = _find_owned_extraction(body.get("extraction-id"))
+    if extraction is None:
+        return None, _error("Feature extraction not found", 404)
+
+    collection_id = body.get("collection-id")
+    collection = None
+    if collection_id is not None:
+        collection = FeatureCollection.find_by_id(collection_id)
+        if (
+            collection is None
+            or _find_owned_extraction(collection.feature_extraction_id) is None
+        ):
+            return None, _error("Feature collection not found", 404)
+
+    if setup.feature_extraction_id != extraction.id:
+        return None, _error(
+            "Analysis setup belongs to a different feature extraction", 400
+        )
+
+    # The body's album selects the clinical features and is stored on the model
+    album = body.get("album")
+    if not isinstance(album, dict) or album.get("album_id") != extraction.album_id:
+        return None, _error("Album does not match the feature extraction", 400)
+
+    if collection is not None and collection.setup_id != setup.id:
+        return None, _error(
+            "Feature collection does not belong to the analysis setup", 400
+        )
+
+    if setup.is_unassigned or not setup.is_locked:
+        return None, _error("Analysis setup must be locked to train models", 409)
+
+    return setup, None
+
+
+def _find_scoped_models(model_ids):
+    """Load models to compare/plot: each must exist and be the user's, and all
+    must belong to one analysis setup. Returns ``(models, error_response)``."""
+    models = []
+    for model_id in model_ids:
+        model = Model.find_by_id(model_id)
+        if model is None or model.user_id != g.user:
+            return None, _error(f"Model {model_id} not found", 404)
+        models.append(model)
+
+    if len({model.setup_id for model in models}) > 1:
+        return None, _error(DIFFERENT_SETUPS_ERROR, 400)
+
+    return models, None
+
+
+def _different_split_model_ids(models):
+    """IDs of models trained on another split than their setup's (legacy
+    setups with mixed splits)."""
+    flagged = []
+    for model in models:
+        setup = model.setup
+        if setup is None:
+            continue
+        model_key = AnalysisSetup.split_key(
+            model.data_splitting_type,
+            model.training_patient_ids,
+            model.test_patient_ids,
+        )
+        setup_key = AnalysisSetup.split_key(
+            setup.data_splitting_type, setup.training_patients, setup.test_patients
+        )
+        if model_key != setup_key:
+            flagged.append(model.id)
+    return flagged
+
+
 @bp.route("/models/<album_id>", methods=("GET", "POST"))
 def models_by_album(album_id):
 
     if request.method == "GET":
-        models = Model.find_by_album(album_id, g.user)
+        setup_id, error = setup_id_query_param()
+        if error is not None:
+            return error
+        models = Model.find_by_album(album_id, g.user, setup_id=setup_id)
         formatted_models = list(map(lambda model: format_model(model), models))
         return jsonify(formatted_models)
 
     if request.method == "POST":
-        # Dictionary with the key corresponding
-        # to a MODALITY + ROI combination and
-        # the value being a JSON representation
-        # of the features (including patient ID)
+        # Outcome, labels and split come from the analysis setup; the
+        # corresponding body fields (label-category-id, labels, data-splitting-type,
+        # train-test-split-type, training-patients, test-patients) are ignored
         body = request.json
 
-        label_category = LabelCategory.find_by_id(body["label-category-id"])
+        setup, error = _validate_training_request(body)
+        if error is not None:
+            return error
+
         user_id = g.user
 
-        feature_extraction_id = body["extraction-id"]
-        collection_id = body["collection-id"]
+        feature_extraction_id = setup.feature_extraction_id
+        collection_id = body.get("collection-id")
         studies = body["studies"]
         album = body["album"]
-        gt = body["labels"]
-        data_splitting_type = body["data-splitting-type"]
-        train_test_split_type = body["train-test-split-type"]
-        training_patients = body["training-patients"]
-        test_patients = body["test-patients"]
         feature_selection = None
 
         try:
             n_steps = train_model(
-                feature_extraction_id,
-                collection_id,
-                album,
-                studies,
-                feature_selection,
-                label_category,
-                data_splitting_type,
-                train_test_split_type,
-                training_patients,
-                test_patients,
-                gt,
-                user_id,
+                extraction_id=feature_extraction_id,
+                collection_id=collection_id,
+                album=album,
+                studies=studies,
+                feature_selection=feature_selection,
+                label_category=setup.label_category,
+                data_splitting_type=setup.data_splitting_type,
+                train_test_splitting_type=setup.train_test_split_type,
+                training_patients=setup.training_patients,
+                test_patients=setup.test_patients,
+                gt=setup_ground_truth(setup),
+                user_id=user_id,
+                setup_id=setup.id,
             )
 
-            training_id = get_training_id(feature_extraction_id, collection_id)
+            training_id = get_training_id(
+                feature_extraction_id, collection_id, setup_id=setup.id
+            )
 
             return jsonify({"training-id": training_id, "n-steps": n_steps})
 
@@ -112,7 +220,9 @@ def compare_models():
 
     print("file in the models api")
     model_ids = json.loads(request.data)["model_ids"]
-    models = [Model.find_by_id(i) for i in model_ids]
+    models, error = _find_scoped_models(model_ids)
+    if error is not None:
+        return error
     model_comparison_df = model_compare_permuation_test(models)
     model_ids_string = [str(i) for i in model_ids]
     csv_filename = f"model_comparisons_{'_'.join(model_ids_string)}.csv"
@@ -147,7 +257,9 @@ def compare_models_data():
 
     print("model comparison data endpoint")
     model_ids = json.loads(request.data)["model_ids"]
-    models = [Model.find_by_id(i) for i in model_ids]
+    models, error = _find_scoped_models(model_ids)
+    if error is not None:
+        return error
     model_comparison_df = model_compare_permuation_test(models)
 
     # Convert DataFrame to dictionary for JSON response
@@ -155,6 +267,7 @@ def compare_models_data():
         "model_ids": model_ids,
         "comparison_matrix": model_comparison_df.to_dict("index"),
         "p_values": {},
+        "warnings": {"different_split_model_ids": _different_split_model_ids(models)},
     }
 
     # Extract p-values for easier frontend access
@@ -192,6 +305,10 @@ def plot_test_predictions(id):
 
     model_ids = [int(mid) for mid in model_ids]
     print("Final model_ids:", model_ids)  # Debug print
+
+    _, error = _find_scoped_models(model_ids)
+    if error is not None:
+        return error
 
     # Check model type from first model to determine plot type
     first_model = Model.find_by_id(model_ids[0])
@@ -236,6 +353,10 @@ def plot_train_predictions(id):
     # Convert model IDs to integers
     model_ids = [int(mid) for mid in model_ids]
     print("Final model_ids:", model_ids)  # Debug print
+
+    _, error = _find_scoped_models(model_ids)
+    if error is not None:
+        return error
 
     # Check model type from first model to determine plot type
     first_model = Model.find_by_id(model_ids[0])
@@ -599,6 +720,10 @@ def get_roc_curve_test_data(id):
         if len(model_ids) > 10:
             return jsonify({"error": "Maximum 10 models allowed for comparison"}), 400
 
+        _, error = _find_scoped_models(model_ids)
+        if error is not None:
+            return error
+
         roc_data = []
 
         # Process each model using your existing helper function
@@ -680,6 +805,10 @@ def get_roc_curve_train_data(id):
 
         if len(model_ids) > 10:
             return jsonify({"error": "Maximum 10 models allowed for comparison"}), 400
+
+        _, error = _find_scoped_models(model_ids)
+        if error is not None:
+            return error
 
         roc_data = []
 
