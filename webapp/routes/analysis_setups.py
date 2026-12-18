@@ -63,4 +63,6 @@ def copy_setup(setup_id):
 
 @bp.route("/analysis-setups/<int:setup_id>", methods=["DELETE"])
 def delete_setup(setup_id):
-    return jsonify(service.delete_setup(setup_id, g.user))
+    # ?delete_outcome=true: also delete the outcome if no other setup uses it
+    delete_outcome = request.args.get("delete_outcome", "").lower() in ("true", "1")
+    return jsonify(service.delete_setup(setup_id, g.user, delete_outcome))

@@ -415,7 +415,11 @@ def copy_setup(setup_id, body, user_id) -> dict:
     }
 
 
-def delete_setup(setup_id, user_id) -> dict:
+def delete_setup(setup_id, user_id, delete_outcome=False) -> dict:
+    """Delete the setup with its collections, models and model files. With
+    ``delete_outcome``, also delete its outcome (and labels) when no other
+    setup or model uses it; ``deleted.outcome`` (only then) says whether it was
+    deleted."""
     setup = get_owned_setup(setup_id, user_id)
 
     collection_ids = [c.id for c in setup.collections]
@@ -433,8 +437,14 @@ def delete_setup(setup_id, user_id) -> dict:
     db.session.delete(setup)
     db.session.flush()
 
+    outcome_deleted = False
     if category is not None:
-        unlock_outcome_if_unused(category)
+        if delete_outcome and not _outcome_in_use(category):
+            Label.query.filter_by(label_category_id=category.id).delete()
+            db.session.delete(category)
+            outcome_deleted = True
+        else:
+            unlock_outcome_if_unused(category)
 
     db.session.commit()
 
@@ -445,7 +455,22 @@ def delete_setup(setup_id, user_id) -> dict:
         except FileNotFoundError:
             pass
 
-    return {"deleted": {"collections": len(collection_ids), "models": len(models)}}
+    deleted = {"collections": len(collection_ids), "models": len(models)}
+    if delete_outcome:
+        deleted["outcome"] = outcome_deleted
+    return {"deleted": deleted}
+
+
+def _outcome_in_use(category) -> bool:
+    """Whether any setup (of any extraction) or model still uses ``category``:
+    the model foreign key cascades, so deleting the outcome would delete them."""
+    return (
+        AnalysisSetup.query.filter(
+            AnalysisSetup.label_category_id == category.id
+        ).count()
+        > 0
+        or Model.query.filter(Model.label_category_id == category.id).count() > 0
+    )
 
 
 def unlock_outcome_if_unused(category) -> None:
