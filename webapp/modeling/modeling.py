@@ -41,6 +41,7 @@ class Modeling(abc.ABC):
         refit_metric,
         n_jobs=1,
         training_id,
+        setup_id=None,
     ):
 
         # Album ID & Other Metadata
@@ -108,6 +109,9 @@ class Modeling(abc.ABC):
 
         # Training ID (for progress reporting)
         self.training_id = training_id
+
+        # Analysis setup the trained model belongs to
+        self.setup_id = setup_id
 
         # Estimator Step (for scoring calculation)
         self.estimator_step = estimator_step
@@ -177,6 +181,7 @@ class Modeling(abc.ABC):
                 "random_seed": self.random_seed,
                 "training_id": self.training_id,
                 "user_id": g.user,
+                "setup_id": self.setup_id,
             },
             serializer="pickle",
             queue=QUEUE_TRAINING,

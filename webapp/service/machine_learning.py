@@ -143,6 +143,7 @@ def train_model(
     test_patients,
     gt,
     user_id,
+    setup_id=None,
 ):
 
     if MODEL_TYPES(label_category.label_type) == MODEL_TYPES.CLASSIFICATION:
@@ -201,7 +202,7 @@ def train_model(
 
     random_seed = get_random_seed()
 
-    training_id = get_training_id(extraction_id, collection_id)
+    training_id = get_training_id(extraction_id, collection_id, setup_id=setup_id)
 
     model = ModelClass(
         feature_extraction_id=extraction_id,
@@ -221,6 +222,7 @@ def train_model(
         refit_metric=refit_metric,
         n_jobs=int(os.environ["GRID_SEARCH_CONCURRENCY"]),
         training_id=training_id,
+        setup_id=setup_id,
     )
 
     return model.create_model()
@@ -504,6 +506,14 @@ def check_if_patients_in_dataframe(features_df, patient_ids):
             raise ValueError(f"Patient {patient_id} not found in the dataframe")
 
 
+def _is_survival_model(model: Model) -> bool:
+    label_category = model.label_category
+    return (
+        label_category is not None
+        and label_category.label_type == MODEL_TYPES.SURVIVAL.value
+    )
+
+
 def model_compare_permuation_test(models: List[Model]) -> DataFrame:
     all_comparisons = []
 
@@ -514,7 +524,7 @@ def model_compare_permuation_test(models: List[Model]) -> DataFrame:
             model_i = models[i]
             model_j = models[j]
 
-            if "Survival" in model_i.name or "Survival" in model_j.name:
+            if _is_survival_model(model_i) or _is_survival_model(model_j):
                 c_index_i = [score["c-index"] for score in model_i.test_scores_values]
                 c_index_j = [score["c-index"] for score in model_j.test_scores_values]
 
