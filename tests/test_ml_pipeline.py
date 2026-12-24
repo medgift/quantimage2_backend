@@ -6,6 +6,9 @@ Classification and Survival pipeline construction, parameter grid generation,
 label encoding, and cross-validation setup.
 """
 
+import logging
+from types import SimpleNamespace
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -288,30 +291,23 @@ class TestSurvivalPipeline:
         cv = surv.get_cv(n_splits=3, n_repeats=1)
         assert isinstance(cv, SurvivalRepeatedStratifiedKFold)
 
-    def test_get_parameter_grid_structure(self):
-        surv = _make_survival_stub()
-        surv.preprocessor = {"preprocessor": [None]}
-        grid = surv.get_parameter_grid()
-        assert isinstance(grid, list)
-        assert len(grid) > 0
-        for entry in grid:
-            assert "preprocessor" in entry
-            assert "analyzer" in entry or any(k.startswith("analyzer") for k in entry)
+    @pytest.mark.parametrize(
+        "name, class_name, params",
+        [
+            (
+                "coxph",
+                "CoxPHSurvivalAnalysis",
+                {"analyzer__alpha": [0.1], "analyzer__n_iter": [100]},
+            ),
+            ("coxnet", "CoxnetSurvivalAnalysis", {}),
+            ("ipc_ridge", "IPCRidge", {}),
+        ],
+    )
+    def test_method_key_selects_matching_analyzer(self, name, class_name, params):
+        options = _make_survival_stub().select_survival_analyzer(name)
 
-    def test_select_coxnet(self):
-        surv = _make_survival_stub()
-        options = surv.select_survival_analyzer("coxnet")
-        assert "analyzer" in options
-
-    def test_select_coxnet_elastic(self):
-        surv = _make_survival_stub()
-        options = surv.select_survival_analyzer("coxnet_elastic")
-        assert "analyzer" in options
-
-    def test_select_ipc_ridge(self):
-        surv = _make_survival_stub()
-        options = surv.select_survival_analyzer("ipc_ridge")
-        assert "analyzer" in options
+        assert [type(a).__name__ for a in options["analyzer"]] == [class_name]
+        assert params.items() <= options.items()
 
     def test_encode_labels(self):
         """Survival encode_labels should produce a structured numpy array."""
@@ -324,12 +320,113 @@ class TestSurvivalPipeline:
 
 
 class TestSurvivalMethods:
-    def test_survival_methods_list(self):
-        from modeling.survival import SURVIVAL_METHODS
+    def test_survival_methods_and_params(self):
+        from modeling.survival import SURVIVAL_METHODS, SURVIVAL_PARAMS
 
-        assert "coxnet" in SURVIVAL_METHODS
-        assert "coxnet_elastic" in SURVIVAL_METHODS
-        assert "ipc_ridge" in SURVIVAL_METHODS
+        assert SURVIVAL_METHODS == ["coxph", "coxnet", "ipc_ridge"]
+        assert SURVIVAL_PARAMS == {
+            "coxph": {"alpha": [0.1], "n_iter": [100]},
+            "coxnet": {"n_alphas": [100], "l1_ratio": [0.5]},
+            "ipc_ridge": {"alpha": [1]},
+        }
+
+
+class TestCoxPHFeatureLimit:
+    """CoxPH is only a grid-search candidate up to COXPH_MAX_FEATURES features."""
+
+    def test_large_training_does_not_disable_coxph_for_later_ones(self):
+        large = _make_survival_stub(n_features=501)
+        small = _make_survival_stub(n_features=500)
+
+        assert large.get_survival_methods() == ["coxnet", "ipc_ridge"]
+        assert small.get_survival_methods() == ["coxph", "coxnet", "ipc_ridge"]
+
+    def test_grid_keeps_coxph_at_the_limit(self):
+        # The input frame has 501 columns: 500 features + PatientID
+        grid = _build_survival(n_features=500).get_parameter_grid()
+
+        assert _analyzer_names(grid) == [
+            "CoxPHSurvivalAnalysis",
+            "CoxnetSurvivalAnalysis",
+            "IPCRidge",
+        ]
+        assert grid[0]["analyzer__alpha"] == [0.1]
+        assert grid[0]["analyzer__n_iter"] == [100]
+        assert all(len(entry["preprocessor"]) == 2 for entry in grid)
+
+    def test_grid_drops_coxph_and_its_params_above_the_limit(self):
+        grid = _build_survival(n_features=501).get_parameter_grid()
+
+        assert _analyzer_names(grid) == ["CoxnetSurvivalAnalysis", "IPCRidge"]
+        assert all(len(entry["preprocessor"]) == 2 for entry in grid)
+        for entry in grid:
+            assert not {"analyzer__alpha", "analyzer__n_iter"} & set(entry)
+
+    def test_building_the_grid_warns_only_when_coxph_is_skipped(self, caplog):
+        caplog.set_level(logging.DEBUG, logger="modeling.survival")
+
+        _build_survival(n_features=500).get_parameter_grid()
+        assert _survival_logs(caplog) == []
+
+        _build_survival(n_features=501).get_parameter_grid()
+        (record,) = _survival_logs(caplog)
+        assert record.levelno == logging.WARNING
+        assert "501" in record.getMessage()
+        assert "500" in record.getMessage()
+
+    @pytest.mark.parametrize(
+        "n_features, n_methods, expected_steps, n_warnings",
+        [(500, 3, 30, 0), (501, 2, 20, 1)],
+    )
+    def test_create_model_step_count_matches_the_grid_sent_to_the_worker(
+        self,
+        mock_celery,
+        auth_context,
+        caplog,
+        n_features,
+        n_methods,
+        expected_steps,
+        n_warnings,
+    ):
+        from sklearn.model_selection import ParameterGrid
+
+        caplog.set_level(logging.DEBUG, logger="modeling.survival")
+
+        n_steps = _build_survival(n_features).create_model()
+
+        mock_celery.send_task.assert_called_once()
+        call = mock_celery.send_task.call_args
+        assert call.args == ("quantimage2tasks.train",)
+        sent = call.kwargs["kwargs"]
+        assert len(sent["parameter_grid"]) == n_methods
+        assert sent["cv"].get_n_splits() == 5
+        assert n_steps == len(ParameterGrid(sent["parameter_grid"])) * 5
+        assert n_steps == expected_steps
+        assert len(_survival_logs(caplog)) == n_warnings
+
+    def test_classification_candidates_do_not_depend_on_feature_count(
+        self, mock_celery, auth_context
+    ):
+        steps = [_build_classification(n).create_model() for n in (2, 501)]
+
+        small, large = [
+            [type(entry["classifier"][0]).__name__ for entry in grid]
+            for grid in (
+                call.kwargs["kwargs"]["parameter_grid"]
+                for call in mock_celery.send_task.call_args_list
+            )
+        ]
+        assert (
+            large
+            == small
+            == [
+                "LogisticRegression",
+                "LogisticRegression",
+                "CalibratedClassifierCV",
+                "RandomForestClassifier",
+            ]
+        )
+        assert steps[0] == steps[1]
 
 
 # ---------------------------------------------------------------------------
@@ -389,11 +486,75 @@ def _make_classification_stub():
     return clf
 
 
-def _make_survival_stub():
+def _make_survival_stub(n_features=3):
     """Create a Survival instance without full __init__."""
     from modeling.survival import Survival
 
     surv = Survival.__new__(Survival)
     surv.random_seed = 42
     surv.preprocessor = {"preprocessor": [None]}
+    surv.feature_names = [f"f{i}" for i in range(n_features)]
     return surv
+
+
+def _build_model(model_class, label_type, estimator_step, labels, n_features):
+    """Construct a model as service.machine_learning.train_model does.
+
+    The features frame holds ``n_features`` feature columns plus PatientID.
+    """
+    patients = list(labels.index)
+    features = pd.DataFrame(
+        np.random.default_rng(0).random((len(patients), n_features)),
+        index=patients,
+        columns=[f"f{i}" for i in range(n_features)],
+    )
+    features.insert(0, "PatientID", patients)
+
+    return model_class(
+        feature_extraction_id=1,
+        collection_id=None,
+        album={"album_id": "test-album-id", "name": "Test Album"},
+        feature_selection=None,
+        feature_names=features.columns,
+        estimator_step=estimator_step,
+        label_category=SimpleNamespace(label_type=label_type, pos_label=None),
+        features_df=features,
+        labels_df=labels,
+        data_splitting_type="fulldataset",
+        train_test_splitting_type=None,
+        training_patients=patients,
+        test_patients=None,
+        random_seed=42,
+        refit_metric=None,
+        training_id=1,
+    )
+
+
+def _build_survival(n_features):
+    from modeling.survival import Survival
+
+    # 6 patients per event value, enough for the default 5 folds
+    labels = pd.DataFrame(
+        {"Time": np.arange(1.0, 13.0), "Event": [0, 1] * 6},
+        index=[f"P{i:02d}" for i in range(12)],
+    )
+    return _build_model(Survival, "Survival", "analyzer", labels, n_features)
+
+
+def _build_classification(n_features):
+    from modeling.classification import Classification
+
+    labels = pd.DataFrame(
+        {"Outcome": [0, 1] * 6}, index=[f"P{i:02d}" for i in range(12)]
+    )
+    return _build_model(
+        Classification, "Classification", "classifier", labels, n_features
+    )
+
+
+def _analyzer_names(grid):
+    return [type(a).__name__ for entry in grid for a in entry["analyzer"]]
+
+
+def _survival_logs(caplog):
+    return [r for r in caplog.records if r.name == "modeling.survival"]
