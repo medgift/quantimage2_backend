@@ -2,6 +2,12 @@
 
 ## Changelog
 
+### 3.5.1
+
+- **CoxPH trained only with 500 features or fewer (#55)** — Survival trainings on large collections could take 8–10 h because of the `CoxPHSurvivalAnalysis` candidate, whose fit time grows faster than p² (about 1,300 s per CV fold at 2,900 features, against 1.7 s for Coxnet). It is now a grid-search candidate only when the training uses at most `COXPH_MAX_FEATURES` (500) features; above that, only Coxnet and IPCRidge are trained and compared, and the backend logs a warning with the feature count. The count is the number of columns trained on, after one-hot encoding clinical features. Existing models are unaffected.
+- **Survival method keys renamed** — Internal keys in `webapp/modeling/survival.py` now match their estimators: `coxph` (was `coxnet`) and `coxnet` (was `coxnet_elastic`). They are not part of the API or the DB.
+- **Deploy notes** — Image tags bumped to 3.5.1. No database migration. Restart `backend`. The training screen will show the limit with medgift/quantimage2-frontend#44.
+
 ### 3.5.0
 
 - **Analysis setups (#61)** — New entity `AnalysisSetup` (table `analysis_setup`): one outcome (label category) plus one data split on one extraction, per user, frozen by an explicit **Lock**. Feature collections and models now belong to a setup (`setup_id` on `feature_collection` and `model`), so models trained on different splits or labels are no longer compared side by side (in prod, 21% of the collections with models held models trained on 2–8 different splits). New blueprint `routes/analysis_setups.py`:
