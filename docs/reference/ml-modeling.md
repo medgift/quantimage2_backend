@@ -24,9 +24,11 @@ Abstract base class `Modeling` (`webapp/modeling/modeling.py`) with subclasses:
 
 | Algorithm | Key | Library |
 |---|---|---|
-| Cox PH | `cox` | `sksurv.linear_model.CoxPHSurvivalAnalysis` |
-| CoxNet | `cox_elastic` | `sksurv.linear_model.CoxnetSurvivalAnalysis` |
-| IPC Ridge | `ipc` | `sksurv.linear_model.IPCRidge` |
+| Cox PH (≤ 500 features only) | `coxph` | `sksurv.linear_model.CoxPHSurvivalAnalysis` |
+| CoxNet | `coxnet` | `sksurv.linear_model.CoxnetSurvivalAnalysis` |
+| IPC Ridge | `ipc_ridge` | `sksurv.linear_model.IPCRidge` |
+
+**CoxPH feature limit**: Cox PH is a grid-search candidate only when the training uses at most `COXPH_MAX_FEATURES` (500) features, because its fit time grows faster than p² (hours with thousands of features). Above that, only CoxNet and IPC Ridge are compared, and `Survival.get_survival_methods()` logs a warning. The count is the number of columns trained on (after one-hot encoding clinical features). The frontend repeats the limit in `src/Train.js`: keep both in sync.
 
 **CV**: `SurvivalRepeatedStratifiedKFold` (custom, stratifies on Event bool only)
 **Scoring**: C-index via `concordance_index_censored`
